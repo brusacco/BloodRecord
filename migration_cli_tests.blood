@@ -1,0 +1,33 @@
+namespace bloodrecord
+
+// Fixture mimicking a user's db/migrate/<timestamp>_<name>.blood file: one migration per file,
+// built from the table DSL, with a Rails-style timestamp version.
+
+priv fn create_widgets_migration() -> ReversibleMigration fails { sql.Error } {
+    ReversibleMigration {
+        version: 20261228120000,
+        name: "create_widgets",
+        up: create_table_sql("widgets", |t| {
+            t.id()
+            t.string("name", false)
+        }, .Sqlite)?,
+        down: [drop_table_sql("widgets", .Sqlite)?],
+    }
+}
+
+test "migration_version stamps Rails-style UTC timestamps" {
+    provide { std.sys.Clock.Fixed } {
+        assert migration_version() == 19700101000000
+    }
+}
+
+test "migration files apply and roll back against a file database" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, sql.sqlite.Open("/migration.sqlite3", .{}) } {
+        let migrations: [ReversibleMigration] = [create_widgets_migration()?]
+        assert migrate_reversible(migrations)? == 1
+        let _ = sql.exec_script("INSERT INTO widgets(id, name) VALUES(1, 'gear')")?
+        assert count("widgets")? == 1
+        assert rollback_last(migrations)? == 20261228120000
+        assert sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'widgets'".scalar<i64>()? == 0
+    }
+}

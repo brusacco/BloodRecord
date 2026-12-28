@@ -5,6 +5,21 @@ pub fn migrate(migrations: [sql.Migration]) -> u64 needs { sql.Db } fails { sql.
     sql.migrate(migrations)?
 }
 
+/// The current UTC wall clock as a Rails-style migration version: `YYYYMMDDHHMMSS` as an integer
+/// (for example, `20261228141900`), ordered chronologically. Stamp new migration files with it at
+/// generation time — both the `version` field and the file name — the way Rails timestamps
+/// `db/migrate/20261228141900_create_articles.rb`.
+pub fn migration_version() -> i64 needs { std.sys.Clock } {
+    let dt = std.time.utc(std.sys.Clock.wall())
+    let y: i64 = dt.date.year.to_i64()
+    let mo: i64 = dt.date.month.to_u64().to_i64()
+    let d: i64 = dt.date.day.to_u64().to_i64()
+    let h: i64 = dt.time.hour.to_u64().to_i64()
+    let mi: i64 = dt.time.minute.to_u64().to_i64()
+    let s: i64 = dt.time.second.to_u64().to_i64()
+    ((((y * 100 + mo) * 100 + d) * 100 + h) * 100 + mi) * 100 + s
+}
+
 /// Roll back the latest create-table migration using its verified original SQL.
 /// Only call this for a migration whose complete reverse is dropping `table`.
 /// The caller must ensure there are no concurrent migrators.
