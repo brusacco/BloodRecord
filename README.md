@@ -672,41 +672,56 @@ What the Rails guide offers that Blood cannot: the `change` method's automatic r
 
 BloodRecord follows the Rails file convention: one migration per file under `db/migrate/`, named with the generation timestamp. Blood compiles the whole package — there is no dynamic migration loading like Ruby's — so a registry file lists the migrations explicitly, and your project ships a small `main` that runs them.
 
-Stamp new files with `migration_version()`, which returns the current UTC time as `YYYYMMDDHHMMSS` (`i64`) — the same shape as Rails' migration versions, ordered chronologically — both in the file name and the `version` field: `db/migrate/20261228141900_create_articles.blood`.
+### Generating the files
+
+The generator is a program in the package; run it from your project's directory and it writes `db/migrate/<timestamp>_create_<table>.blood` there — the analog of `rails generate model`:
+
+```console
+blood run bloodrecord.main -- model Article title:string! body:text published:boolean article:references
+```
+
+Column specs are `name:type`, with types `string`, `text`, `integer`, `bigint`, `real`, `boolean`, and `references` (adds `<name>_id` referencing the pluralized table); a trailing `!` makes the column `NOT NULL`. The model name is pluralized and snake-cased for the table (`Article` → `articles`), and the file version is the current UTC time as `YYYYMMDDHHMMSS` (`migration_version()` does this by hand if you prefer). The emitted file uses the block DSL and contains no hand-written SQL:
 
 ```blood
-// db/migrate/20261228141900_create_articles.blood
-namespace myapp
-
-pub fn create_articles_migration() -> ReversibleMigration fails { sql.Error } {
-    ReversibleMigration {
+// db/migrate/20261228141900_create_articles.blood (generated; edit as needed)
+pub fn create_articles_migration() -> bloodrecord.ReversibleMigration fails { sql.Error } {
+    bloodrecord.ReversibleMigration {
         version: 20261228141900,
         name: "create_articles",
         up: bloodrecord.create_table_sql("articles", |t| {
             t.id()
             t.string("title", false)
+            t.text("body")
+            t.boolean("published")
+            t.references("article", "articles")
         }, sql.Dialect.Sqlite)?,
-        down: [bloodrecord.drop_table_sql("articles", sql.Dialect.Sqlite)?],
+        down: [bloodrecord.drop_table_sql("articles", .Sqlite)?],
     }
 }
 ```
+
+Generated files carry no `namespace` declaration and inherit your package's, so the registry can reference them directly.
+
+### Registering and running them
 
 ```blood
 // db/migrate/registry.blood
 namespace myapp
 
-pub fn migrations() -> [ReversibleMigration] fails { sql.Error } {
-    [create_articles_migration()?]
+pub fn migrations() -> Vec<bloodrecord.ReversibleMigration> fails { sql.Error } {
+    let out: Vec<bloodrecord.ReversibleMigration> = []
+    out.push(create_articles_migration()?)
+    out
 }
 ```
 
-The database layer can only be wired in a `main` (or `test`) `provide` block, so the analog of `rails db:migrate` is a small program in your project:
+The database layer can only be wired in a `main` (or `test`) `provide` block, so the analog of `rails db:migrate` is a small program in your project. A file that declares a `main` needs an explicit namespace — that is how `blood run` finds the entry:
 
 ```blood
 // db/migrate_cmd.blood
 namespace myapp
 
-pub fn main() needs { std.sys.Clock } fails { sql.Error } {
+pub fn main() needs { std.sys.Clock, std.sys.Fs } fails { sql.Error } {
     provide { std.sys.Clock.Live, std.sys.Stdio = std.sys.SystemStdio, sql.sqlite.Open("myapp.db", .{}) } {
         let n = bloodrecord.migrate_reversible(migrations())?
         std.sys.Stdio.eprintln("applied ${n} migration(s)")
@@ -716,14 +731,14 @@ pub fn main() needs { std.sys.Clock } fails { sql.Error } {
 
 Run it with `blood run myapp.main`. Rollback (`db:rollback`) is the same shape calling `bloodrecord.rollback_last(migrations())?` or `rollback_steps(migrations, n)?`; `applied_versions()` and `pending_versions(migrations)` report status. Put each command in its own namespace file (`namespace myapp.tools` → `blood run myapp.tools.main`) to keep them apart.
 
-The consuming project's `package.blood` needs the dependency and the capability grants:
+The consuming project's `package.blood` needs the dependency and the capability grants — `.Env` covers the generator program's argument reading:
 
 ```blood
 Package {
     name: "myapp"
     version: "0.1.0"
     deps: [
-        Dep { name: "bloodrecord", source: .Git { url: "https://github.com/brusacco/BloodRecord.git", tag: "v0.1.0" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bloodrecord", source: .Git { url: "https://github.com/brusacco/BloodRecord.git", tag: "v0.1.0" }, caps: [.Clock, .Fs, .Stdio, .Env] }
     ]
     grants: [
         Grant { via: ["bloodrecord", "sql"], caps: [.Clock] }
@@ -733,7 +748,7 @@ Package {
 }
 ```
 
-Models already live in files of your own — a Blood model is a struct in your package, so `app/models/article.blood` is just good organization, not a framework requirement. What Blood cannot offer, unlike Rails, is a `rails generate` that writes these files for you: Blood has no code generation, so the timestamp comes from `migration_version()` and the files are created by hand (or by a generator script you write yourself over `std.sys.Fs`).
+Models already live in files of your own — a Blood model is a struct in your package, so `app/models/article.blood` is just good organization, not a framework requirement. Unlike `rails generate model`, the generator writes the migration only; the model struct and its `Model` implementation stay hand-written, because BloodRecord models declare their queries explicitly.
 
 ## Active Record Basics coverage
 
