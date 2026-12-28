@@ -703,11 +703,18 @@ BloodRecord follows the Rails file convention: one migration per file under `db/
 
 ### Generating the files
 
-The generator is a program in the package; run it from your project's directory and it writes `db/migrate/<timestamp>_create_<table>.blood` there — the analog of `rails generate model`:
+The generator core is `generate(args)`, which writes `db/migrate/<timestamp>_create_<table>.blood` into the current directory — the analog of `rails generate model`. Wire it into a one-line `main` of your own project, in its own namespace so it coexists with the migrate command's `main`:
 
-```console
-blood run bloodrecord.main -- model Article title:string! body:text published:boolean article:references
+```blood
+// gen.blood — run: blood run myapp.gen.main -- model Article title:string! body:text published:boolean article:references
+namespace myapp.gen
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
+    bloodrecord.generate(std.os.args())?
+}
 ```
+
+The package also ships a `bloodrecord.main` program, but it only runs when bloodrecord is the build-root package (its own checkout or a workspace member); a dependency's `main` is not a runnable entry from an external package.
 
 Column specs are `name:type`, with types `string`, `text`, `integer`, `bigint`, `real`, `boolean`, and `references` (adds `<name>_id` referencing the pluralized table); a trailing `!` makes the column `NOT NULL`. The model name is pluralized and snake-cased for the table (`Article` → `articles`), and the file version is the current UTC time as `YYYYMMDDHHMMSS` (`migration_version()` does this by hand if you prefer). The emitted file uses the block DSL and contains no hand-written SQL:
 

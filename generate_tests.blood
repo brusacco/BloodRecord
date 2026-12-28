@@ -35,3 +35,21 @@ test "migration_file_contents rejects malformed specs" {
     assert (try migration_file_contents("Article", 1, ["title:string:extra"])) is .Err(_)
     assert (try migration_file_contents("9bad", 1, ["title:string"])) is .Err(_)
 }
+
+test "generate writes the migration file through the Fs service" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Null } {
+        generate(["model", "Article", "title:string!", "body:text"])?
+        let path = "db/migrate/19700101000000_create_articles.blood"
+        assert std.sys.Fs.exists(path)?
+        let contents = std.sys.Fs.read_text(path)?
+        assert contents.contains("pub fn create_articles_migration()")
+        assert contents.contains("t.string(\"title\", false)")
+    }
+}
+
+test "generate without a model argument reports usage and writes nothing" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Null } {
+        generate(["model"])?
+        assert !std.sys.Fs.exists("db/migrate")?
+    }
+}

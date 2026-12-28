@@ -88,15 +88,18 @@ priv fn generated_typed_line(kind: str, name: str, not_null: bool) -> str fails 
     line
 }
 
-/// The `bloodrecord` generator program: `blood run bloodrecord.main -- model <Name>
-/// <field>:<type>...` writes `db/migrate/<timestamp>_create_<table>.blood` into the
-/// current directory, the analog of `rails generate model`.
-pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
-    let args = std.os.args()
+/// Parse generator arguments (`model <Name> <field>:<type>...`) and write
+/// `db/migrate/<timestamp>_create_<table>.blood` into the current directory —
+/// the analog of `rails generate model`. Public so consumer packages wire it
+/// into their own `main` (a dependency's `main` program is only runnable when
+/// bloodrecord itself is the build root):
+/// `bloodrecord.generate(std.os.args())?` in a one-line main that needs
+/// `{ std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock }`.
+pub fn generate(args: [str]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
     if args.len() < 3 || args[0] != "model" {
-        std.sys.Stdio.eprintln("usage: blood run bloodrecord.main -- model <Name> <field>:<type>...")
+        std.sys.Stdio.eprintln("usage: model <Name> <field>:<type>...")
         std.sys.Stdio.eprintln("kinds: string text integer bigint real boolean references; suffix '!' = NOT NULL")
-        std.sys.Stdio.eprintln("example: blood run bloodrecord.main -- model Article title:string! body:text published:boolean")
+        std.sys.Stdio.eprintln("example: model Article title:string! body:text published:boolean")
         return
     }
     let model = args[1].clone()
@@ -121,4 +124,10 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fa
     let message: str = "generated "
     message.push(path)
     std.sys.Stdio.eprintln(message)
+}
+
+/// The generator program for the build-root case (this checkout or a workspace
+/// member): `blood run bloodrecord.main -- model <Name> <field>:<type>...`.
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, sql.Error } {
+    generate(std.os.args())?
 }
