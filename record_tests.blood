@@ -1,0 +1,1765 @@
+namespace bloodrecord
+
+@derive(sql.Table, Eq, Show)
+@sql.Table(name: "users")
+priv struct User {
+    priv id: i64,
+    priv email: str,
+}
+
+@derive(sql.Table, Eq, Show)
+@sql.Table(name: "posts")
+priv struct Post {
+    priv id: i64,
+    priv user_id: i64,
+    priv title: str,
+}
+
+@derive(sql.Table, Eq, Show)
+@sql.Table(name: "locked_items")
+priv struct LockedItem {
+    priv id: i64,
+    priv name: str,
+    priv lock_version: i64,
+}
+
+impl Model for LockedItem {
+    fn validate(item: LockedItem) -> Errors {
+        let errors = Errors.new()
+        errors.presence("name", item.name)
+        errors
+    }
+    fn insert_query(item: LockedItem) -> sql.Query {
+        sql"INSERT INTO locked_items(id, name, lock_version) VALUES(${item.id}, ${item.name}, ${item.lock_version})"
+    }
+    fn update_query(item: LockedItem) -> sql.Query {
+        sql"UPDATE locked_items SET name = ${item.name}, lock_version = ${item.lock_version} + 1 WHERE id = ${item.id} AND lock_version = ${item.lock_version}"
+    }
+}
+
+impl LockableModel for LockedItem {
+    fn lock_version(item: LockedItem) -> i64 { item.lock_version }
+    fn with_bumped_lock(item: LockedItem) -> LockedItem {
+        LockedItem { id: item.id, name: item.name.clone(), lock_version: item.lock_version + 1 }
+    }
+}
+
+test "presence and length errors accumulate" {
+    let errors = Errors.new()
+    errors.presence("name", "  ")
+    errors.min_bytes("password", "ab", 3)
+    assert errors.count() == 2
+    assert errors.all()[0].field == "name"
+    assert errors.all()[1].field == "password"
+}
+
+test "valid values do not produce errors" {
+    let errors = Errors.new()
+    errors.presence("name", "Ada")
+    errors.min_bytes("password", "abcd", 3)
+    assert errors.is_empty()
+}
+
+test "SQLite CRUD and related records" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL UNIQUE); CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), title TEXT NOT NULL)")?
+        let _ = User.insert(User { id: 1, email: "ada@example.com" })?
+        let _ = Post.insert(Post { id: 1, user_id: 1, title: "First post" })?
+        let user = User.find(1)?
+        assert user.is_some()
+        let posts = related<Post>("posts", "user_id", 1)?
+        assert posts.len() == 1
+        assert posts[0].title == "First post"
+        let _ = User.update(User { id: 1, email: "grace@example.com" })?
+        let changed = User.find(1)?
+        assert changed.is_some()
+        let _ = Post.delete(1)?
+        let _ = User.delete(1)?
+        assert User.find(1)?.is_none()
+    }
+}
+
+test "range and maximum length validation includes boundaries" {
+    let errors = Errors.new()
+    errors.max_bytes("name", "abcd", 4)
+    errors.in_range("age", 18, 18, 100)
+    errors.in_range("age", 100, 18, 100)
+    assert errors.is_empty()
+    errors.max_bytes("name", "abcde", 4)
+    errors.in_range("age", 17, 18, 100)
+    errors.in_range("age", 101, 18, 100)
+    assert errors.count() == 3
+}
+
+test "generic find all and count use the database" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL)")?
+        let _ = User.insert(User { id: 1, email: "ada@example.com" })?
+        let found = find<User>("users", 1)?
+        assert found.is_some()
+        assert find<User>("users", 2)?.is_none()
+        assert all<User>("users")?.len() == 1
+        assert count("users")? == 1
+    }
+}
+
+test "related one finds an optional associated row" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL)")?
+        let _ = Post.insert(Post { id: 1, user_id: 2, title: "First" })?
+        assert related_one<Post>("posts", "user_id", 2)?.is_some()
+        assert related_one<Post>("posts", "user_id", 3)?.is_none()
+    }
+}
+
+impl Model for User {
+    fn validate(user: User) -> Errors {
+        let errors = Errors.new()
+        errors.presence("email", user.email)
+        errors
+    }
+    fn insert_query(user: User) -> sql.Query {
+        sql"INSERT INTO users(id, email) VALUES(${user.id}, ${user.email})"
+    }
+    fn update_query(user: User) -> sql.Query {
+        sql"UPDATE users SET email = ${user.email} WHERE id = ${user.id}"
+    }
+}
+
+impl Model for Post {
+    fn validate(post: Post) -> Errors {
+        let errors = Errors.new()
+        errors.presence("title", post.title)
+        errors
+    }
+    fn insert_query(post: Post) -> sql.Query {
+        sql"INSERT INTO posts(id, user_id, title) VALUES(${post.id}, ${post.user_id}, ${post.title})"
+    }
+    fn update_query(post: Post) -> sql.Query {
+        sql"UPDATE posts SET user_id = ${post.user_id}, title = ${post.title} WHERE id = ${post.id}"
+    }
+}
+
+test "save validates before inserting and updates existing records" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL)")?
+        let invalid = save(User { id: 1, email: " " }, .New)?
+        match invalid {
+            .Invalid(errors) => assert errors.count() == 1,
+            .Saved(_) => assert false,
+        }
+        assert count("users")? == 0
+        let created = save(User { id: 1, email: "ada@example.com" }, .New)?
+        match created {
+            .Saved(n) => assert n == 1,
+            .Invalid(_) => assert false,
+        }
+        let updated = save(User { id: 1, email: "grace@example.com" }, .Persisted)?
+        match updated {
+            .Saved(n) => assert n == 1,
+            .Invalid(_) => assert false,
+        }
+        let rejected = save(User { id: 1, email: "" }, .Persisted)?
+        assert rejected is .Invalid(_)
+        let duplicate = try save(User { id: 1, email: "duplicate@example.com" }, .New)
+        assert duplicate is .Err(_)
+        let user = User.find(1)?
+        assert user.is_some()
+        if user is .Some(found) { assert found.email == "grace@example.com" }
+    }
+}
+
+test "ordered endpoints and text filters" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL)")?
+        assert first<User>("users")?.is_none()
+        assert last<User>("users")?.is_none()
+        let _ = User.insert(User { id: 3, email: "other@example.com" })?
+        let _ = User.insert(User { id: 1, email: "o'hara@example.com" })?
+        let low = first<User>("users")?
+        let high = last<User>("users")?
+        if low is .Some(user) { assert user.id == 1 } else { assert false }
+        if high is .Some(user) { assert user.id == 3 } else { assert false }
+        assert where_text<User>("users", "email", "o'hara@example.com")?.len() == 1
+        assert where_text<User>("users", "email", "' OR 1=1 --")?.len() == 0
+        let invalid = try all<User>("users; DROP TABLE users")
+        assert invalid is .Err(_)
+        assert count("users")? == 2
+    }
+}
+
+test "relations combine filters ordering and limits" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL)")?
+        let _ = Post.insert(Post { id: 1, user_id: 2, title: "A" })?
+        let _ = Post.insert(Post { id: 2, user_id: 2, title: "A" })?
+        let _ = Post.insert(Post { id: 3, user_id: 2, title: "B" })?
+        let rel = Relation.new("posts")
+        rel.where_int("user_id", 2)
+        rel.where_text("title", "A")
+        rel.order_desc("id")
+        rel.limit(1)
+        let posts = rel.all<Post>()?
+        assert posts.len() == 1
+        assert posts[0].id == 2
+        let bad = Relation.new("posts")
+        bad.limit(-1)
+        assert (try bad.all<Post>()) is .Err(_)
+    }
+}
+
+test "comparison, like, list, and OR operators filter rows" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL)")?
+        let _ = Post.insert(Post { id: 1, user_id: 1, title: "Alpha" })?
+        let _ = Post.insert(Post { id: 2, user_id: 2, title: "Beta" })?
+        let _ = Post.insert(Post { id: 3, user_id: 3, title: "Gamma" })?
+        let gt = Relation.new("posts")
+        gt.where_gt("id", 1i64)
+        assert gt.all<Post>()?.len() == 2
+        let ge = Relation.new("posts")
+        ge.where_ge("id", 2i64)
+        assert ge.all<Post>()?.len() == 2
+        let lt = Relation.new("posts")
+        lt.where_lt("id", 3i64)
+        assert lt.all<Post>()?.len() == 2
+        let ne = Relation.new("posts")
+        ne.where_ne("title", "Alpha")
+        assert ne.all<Post>()?.len() == 2
+        let like = Relation.new("posts")
+        like.where_like("title", "%eta%")
+        assert like.all<Post>()?.len() == 1
+        let in_ids: Vec<i64> = [1, 3]
+        let in_rel = Relation.new("posts")
+        in_rel.where_in("user_id", in_ids)
+        assert in_rel.all<Post>()?.len() == 2
+        let not_in_ids: Vec<i64> = [2]
+        let not_in_rel = Relation.new("posts")
+        not_in_rel.where_not_in("user_id", not_in_ids)
+        assert not_in_rel.all<Post>()?.len() == 2
+        let empty: [i64; 0] = []
+        let empty_rel = Relation.new("posts")
+        empty_rel.where_in("user_id", empty)
+        assert empty_rel.all<Post>()?.len() == 0
+        let or_rel = Relation.new("posts")
+        or_rel.where_any([sql.eq(sql.ident("user_id"), 1i64), sql.eq(sql.ident("user_id"), 3i64)])
+        assert or_rel.all<Post>()?.len() == 2
+        let mixed = Relation.new("posts")
+        mixed.where_text("title", "Alpha")
+        mixed.where_any([sql.eq(sql.ident("user_id"), 1i64), sql.eq(sql.ident("user_id"), 3i64)])
+        assert mixed.all<Post>()?.len() == 1
+    }
+}
+
+test "bulk update_all sets several columns in one statement" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL)")?
+        let _ = Post.insert(Post { id: 1, user_id: 1, title: "old" })?
+        let _ = Post.insert(Post { id: 2, user_id: 1, title: "old" })?
+        let scope = has_many("posts", "user_id", 1)
+        let assigns: Vec<Assign> = [
+            Assign { column: "title", value: sql.text("new") },
+            Assign { column: "user_id", value: sql.int(9) },
+        ]
+        assert scope.update_all(assigns)? == 2
+        let updated = all<Post>("posts")?
+        assert updated.len() == 2
+        assert updated[0].title == "new"
+        assert updated[0].user_id == 9
+    }
+}
+
+test "full_messages formats field and message" {
+    let errors = Errors.new()
+    errors.presence("name", "  ")
+    errors.min_bytes("password", "ab", 3)
+    let messages = errors.full_messages()
+    assert messages.len() == 2
+    assert messages[0] == "name must be present"
+    assert messages[1] == "password is too short"
+}
+
+test "format validation uses a caller-supplied predicate" {
+    let errors = Errors.new()
+    errors.format("name", "", |v: str| -> bool { v.len() > 0 }, "must not be empty")
+    assert errors.count() == 1
+    errors.format("name", "Ada", |v: str| -> bool { v.len() > 0 }, "must not be empty")
+    assert errors.count() == 1
+    let messages = errors.full_messages()
+    assert messages[0] == "name must not be empty"
+}
+
+test "raw insert bypasses validation" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL)")?
+        assert insert(User { id: 1, email: "" })? == 1
+        assert count("users")? == 1
+    }
+}
+
+test "insert_all bulk inserts rows in order" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL)")?
+        let batch: Vec<Post> = [
+            Post { id: 1, user_id: 1, title: "First" },
+            Post { id: 2, user_id: 1, title: "Second" },
+            Post { id: 3, user_id: 2, title: "Third" },
+        ]
+        let cols: Vec<str> = ["id", "user_id", "title"]
+        let n = insert_all("posts", cols, batch, |p, mut out| {
+            out.push(sql.int(p.id))
+            out.push(sql.int(p.user_id))
+            out.push(sql.text(p.title))
+        })?
+        assert n == 3
+        assert count("posts")? == 3
+        let found = find<Post>("posts", 2)?
+        assert found.is_some()
+        if found is .Some(post) { assert post.title == "Second" }
+    }
+}
+
+test "save_unique rejects duplicates and allows the same row on update" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL)")?
+        let fresh: Vec<UniqueRule> = [UniqueRule { column: "email", value: sql.text("ada@example.com"), exclude_id: .None, scopes: [] }]
+        let created = save_unique(User { id: 1, email: "ada@example.com" }, .New, "users", fresh)?
+        assert created is .Saved(_)
+        let duplicate: Vec<UniqueRule> = [UniqueRule { column: "email", value: sql.text("ada@example.com"), exclude_id: .None, scopes: [] }]
+        let dup = save_unique(User { id: 2, email: "ada@example.com" }, .New, "users", duplicate)?
+        assert dup is .Invalid(_)
+        assert count("users")? == 1
+        let self_rule: Vec<UniqueRule> = [UniqueRule { column: "email", value: sql.text("ada@example.com"), exclude_id: .Some(1), scopes: [] }]
+        let unchanged = save_unique(User { id: 1, email: "ada@example.com" }, .Persisted, "users", self_rule)?
+        assert unchanged is .Saved(_)
+    }
+}
+
+test "save_bang fails on invalid and succeeds on valid" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL)")?
+        let rec = Record.new(User { id: 1, email: "" })
+        let is_email_error: bool = try {
+            let _ = rec.save_bang()?
+            false
+        } catch {
+            InvalidRecord { errors } => errors.all()[0].field == "email",
+            _ => ?,
+        }
+        assert is_email_error
+        assert rec.state() == .New
+        rec.value.email = "ada@example.com"
+        assert rec.save_bang()? == 1
+        assert rec.state() == .Persisted
+        assert count("users")? == 1
+    }
+}
+
+test "optimistic locking succeeds and bumps the in-memory version" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE locked_items(id INTEGER PRIMARY KEY, name TEXT NOT NULL, lock_version INTEGER NOT NULL)")?
+        let rec = Record.new(LockedItem { id: 1, name: "v0", lock_version: 0 })
+        assert rec.save_locked()? is .Saved
+        assert rec.state() == .Persisted
+        rec.value.name = "v1"
+        assert rec.save_locked()? is .Saved
+        assert rec.value.lock_version == 1
+        let row = find<LockedItem>("locked_items", 1)?
+        if row is .Some(item) {
+            assert item.lock_version == 1
+            assert item.name == "v1"
+        } else { assert false }
+    }
+}
+
+test "optimistic locking detects a stale update" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE locked_items(id INTEGER PRIMARY KEY, name TEXT NOT NULL, lock_version INTEGER NOT NULL)")?
+        let rec = Record.new(LockedItem { id: 1, name: "initial", lock_version: 0 })
+        assert rec.save_locked()? is .Saved
+        // Another writer changes the row behind our back.
+        sql"UPDATE locked_items SET name = 'theirs', lock_version = 7 WHERE id = 1".exec()?
+        rec.value.name = "mine"
+        // Our in-memory lock_version is still 0, so the locked update matches no row.
+        assert rec.save_locked()? is .Stale
+        let row = find<LockedItem>("locked_items", 1)?
+        if row is .Some(item) {
+            assert item.lock_version == 7
+            assert item.name == "theirs"
+        } else { assert false }
+    }
+}
+
+test "preload_has_many batch-loads children grouped by parent" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL)")?
+        let _ = Post.insert(Post { id: 1, user_id: 1, title: "A" })?
+        let _ = Post.insert(Post { id: 2, user_id: 1, title: "B" })?
+        let _ = Post.insert(Post { id: 3, user_id: 2, title: "C" })?
+        let parent_ids: Vec<i64> = [1, 2]
+        let grouped = preload_has_many("posts", "user_id", parent_ids, |p: Post| -> i64 { p.user_id })?
+        assert grouped.len() == 2
+        assert grouped.contains(1i64)
+        assert grouped.contains(2i64)
+        assert !grouped.contains(99i64)
+        let first = grouped.get_view(1i64)
+        assert first.is_some()
+        if first is .Some(posts) { assert posts.len() == 2 }
+        let second = grouped.get_view(2i64)
+        if second is .Some(posts) { assert posts.len() == 1 }
+    }
+}
+
+test "destroy_with_dependents removes children and parent atomically" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL); CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL)")?
+        let _ = User.insert(User { id: 1, email: "ada@example.com" })?
+        let _ = User.insert(User { id: 2, email: "grace@example.com" })?
+        let _ = Post.insert(Post { id: 1, user_id: 1, title: "A" })?
+        let _ = Post.insert(Post { id: 2, user_id: 1, title: "B" })?
+        let _ = Post.insert(Post { id: 3, user_id: 2, title: "C" })?
+        let user = Record.persisted(User { id: 1, email: "ada@example.com" })
+        let dependents: Vec<Relation> = [has_many("posts", "user_id", 1)]
+        assert destroy_with_dependents(mut user, dependents)? == 1
+        assert find<User>("users", 1)?.is_none()
+        assert find<User>("users", 2)?.is_some()
+        assert count("posts")? == 1
+        assert find<Post>("posts", 3)?.is_some()
+    }
+}
+
+test "migrations apply once" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        let items: Vec<sql.Migration> = [sql.Migration { version: 1, name: "users", up: "CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL)" }]
+        assert migrate(items)? == 1
+        assert migrate(items)? == 0
+        assert count("users")? == 0
+    }
+}
+
+test "record tracks successful persistence and invalid saves preserve state" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL)")?
+        let rec = Record.new(User { id: 8, email: "" })
+        assert rec.save()? is .Invalid(_)
+        assert rec.state() == .New
+        rec.value.email = "ada@example.com"
+        assert rec.save()? is .Saved(_)
+        assert rec.state() == .Persisted
+        rec.value.email = "updated@example.com"
+        assert rec.save()? is .Saved(_)
+        assert count("users")? == 1
+        let found = find_by_text<User>("users", "email", "updated@example.com")?
+        assert found.is_some()
+        assert find_by_key<User>("users", "id", 8)?.is_some()
+        assert delete_by_key("users", "id", 8)? == 1
+        assert count("users")? == 0
+    }
+}
+
+test "bulk updates and deletes are scoped and parameterized" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL)")?
+        let _ = Post.insert(Post { id: 1, user_id: 1, title: "old" })?
+        let _ = Post.insert(Post { id: 2, user_id: 2, title: "old" })?
+        let scope = has_many("posts", "user_id", 1)
+        assert scope.update_all_text("title", "O'Hara")? == 1
+        assert find_by_text<Post>("posts", "title", "O'Hara")?.is_some()
+        assert scope.delete_all()? == 1
+        assert count("posts")? == 1
+        let all_posts = Relation.new("posts")
+        assert (try all_posts.delete_all()) is .Err(_)
+        assert (try all_posts.update_all_text("title", "bad")) is .Err(_)
+        let limited = has_many("posts", "user_id", 2)
+        limited.limit(1)
+        assert (try limited.delete_all()) is .Err(_)
+        assert count("posts")? == 1
+    }
+}
+
+test "explicit associations resolve parents children and join tables" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL); CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL); CREATE TABLE memberships(user_id INTEGER NOT NULL, post_id INTEGER NOT NULL)")?
+        let _ = User.insert(User { id: 1, email: "ada@example.com" })?
+        let _ = Post.insert(Post { id: 2, user_id: 1, title: "First" })?
+        sql.exec_script("INSERT INTO memberships(user_id, post_id) VALUES(1,2)")?
+        assert belongs_to<User>("users", "id", .Some(1))?.is_some()
+        assert belongs_to<User>("users", "id", .None)?.is_none()
+        assert has_one<Post>("posts", "user_id", 1)?.is_some()
+        assert has_many("posts", "user_id", 1).all<Post>()?.len() == 1
+        assert through<Post>("posts", "id", "memberships", "post_id", "user_id", 1)?.len() == 1
+        assert through<Post>("posts", "id", "memberships", "post_id", "user_id", 2)?.is_empty()
+    }
+}
+
+impl SqlCallbacks for User {
+    fn before_save(user: User) -> Vec<sql.Query> {
+        [sql"INSERT INTO audit(event) VALUES(${"before"})"]
+    }
+    fn after_save(user: User) -> Vec<sql.Query> {
+        [sql"INSERT INTO audit(event) VALUES(${user.email})"]
+    }
+}
+
+test "SQL callbacks execute in the same transaction as the write" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL); CREATE TABLE audit(event TEXT NOT NULL)")?
+        assert save_with_callbacks(User { id: 1, email: "" }, .New)? is .Invalid(_)
+        assert count("audit")? == 0
+        assert save_with_callbacks(User { id: 1, email: "ada" }, .New)? is .Saved(_)
+        assert count("users")? == 1
+        assert count("audit")? == 2
+        let failed = try save_with_callbacks(User { id: 1, email: "duplicate" }, .New)
+        assert failed is .Err(_)
+        assert count("audit")? == 2
+    }
+}
+
+test "callback failures and missing updates roll back earlier hooks" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL); CREATE TABLE audit(event TEXT NOT NULL CHECK(event <> 'reject'))")?
+        assert (try save_with_callbacks(User { id: 1, email: "reject" }, .New)) is .Err(_)
+        assert count("users")? == 0
+        assert count("audit")? == 0
+        assert (try save_with_callbacks(User { id: 9, email: "missing" }, .Persisted)) is .Err(_)
+        assert count("audit")? == 0
+    }
+}
+
+@derive(sql.Row, Eq, Show)
+priv struct GeneratedUser {
+    priv id: Option<i64>,
+    priv email: str,
+}
+
+impl Model for GeneratedUser {
+    fn validate(user: GeneratedUser) -> Errors {
+        let errors = Errors.new()
+        errors.presence("email", user.email)
+        errors
+    }
+    fn insert_query(user: GeneratedUser) -> sql.Query {
+        sql"INSERT INTO generated_users(email) VALUES(${user.email})"
+    }
+    fn update_query(user: GeneratedUser) -> sql.Query {
+        sql"UPDATE generated_users SET email = ${user.email} WHERE id = ${user.id}"
+    }
+}
+
+impl ReturningModel for GeneratedUser {
+    fn insert_returning(user: GeneratedUser) -> sql.Query {
+        sql"INSERT INTO generated_users(email) VALUES(${user.email}) RETURNING id, email"
+    }
+    fn update_returning(user: GeneratedUser) -> sql.Query {
+        sql"UPDATE generated_users SET email = ${user.email} WHERE id = ${user.id} RETURNING id, email"
+    }
+}
+
+test "returning saves generated keys and refreshes existing records" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE generated_users(id INTEGER PRIMARY KEY, email TEXT NOT NULL)")?
+        let record = Record.new(GeneratedUser { id: .None, email: "" })
+        assert record.save_returning()? is .Invalid(_)
+        assert record.state() == .New
+        assert count("generated_users")? == 0
+        record.value.email = "ada@example.com"
+        assert record.save_returning()? is .Saved
+        assert record.state() == .Persisted
+        assert record.value.id.is_some()
+        record.value.email = "grace@example.com"
+        assert record.save_returning()? is .Saved
+        assert record.value.email == "grace@example.com"
+        assert count("generated_users")? == 1
+        let id = record.value.id ?? 0
+        assert find_required<GeneratedUser>("generated_users", "id", id)?.email == "grace@example.com"
+        assert (try find_required<GeneratedUser>("generated_users", "id", 12345)) is .Err(_)
+        assert take<GeneratedUser>("generated_users")?.is_some()
+        let missing = Record.persisted(GeneratedUser { id: .Some(999), email: "missing@example.com" })
+        assert (try missing.save_returning()) is .Err(_)
+        assert missing.value.id == .Some(999)
+        assert count("generated_users")? == 1
+    }
+}
+
+test "derived schemas run on sqlite and render for postgres" {
+    assert create_table_sql<User>(.Sqlite).contains("users")
+    assert create_table_sql<User>(.Postgres).contains("users")
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        create_table<User>()?
+        let _ = User.insert(User { id: 1, email: "ada@example.com" })?
+        assert count("users")? == 1
+    }
+}
+
+test "relations render bound SQL for sqlite and postgres" {
+    let relation = Relation.new("users")
+    relation.where_text("email", "O'Hara")
+    relation.order_desc("id")
+    let query = relation.query()?
+    let sqlite = query.build(.Sqlite)?
+    let postgres = query.build(.Postgres)?
+    assert sqlite.0.contains("\"users\"")
+    assert postgres.0.contains("\"users\"")
+    assert sqlite.0.contains("?")
+    assert postgres.0.contains("$$1")
+    assert !sqlite.0.contains("O'Hara")
+    assert !postgres.0.contains("O'Hara")
+    assert sqlite.1.len() == 1
+    assert postgres.1.len() == 1
+}
+
+impl DeletableModel for User {
+    fn delete_query(user: User) -> sql.Query {
+        sql"DELETE FROM users WHERE id = ${user.id}"
+    }
+}
+
+test "deleting a record tracks state and prevents saving it again" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL)")?
+        let record = Record.new(User { id: 10, email: "ada@example.com" })
+        assert (try record.delete()) is .Err(_)
+        assert record.save()? is .Saved(_)
+        assert record.delete()? == 1
+        assert record.state() == .Destroyed
+        assert count("users")? == 0
+        assert (try record.delete()) is .Err(_)
+        assert (try record.save()) is .Err(_)
+    }
+}
+
+@derive(sql.Row)
+priv struct NullableUser {
+    priv id: i64,
+    priv email: Option<str>,
+}
+
+test "relations support nullable fields" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE contacts(id INTEGER PRIMARY KEY, email TEXT); INSERT INTO contacts VALUES(1, NULL); INSERT INTO contacts VALUES(2, 'ada@example.com')")?
+        let missing = Relation.new("contacts")
+        missing.where_null("email")
+        assert missing.all<NullableUser>()?.len() == 1
+        let present = Relation.new("contacts")
+        present.where_not_null("email")
+        assert present.all<NullableUser>()?.len() == 1
+    }
+}
+
+impl SqlDestroyCallbacks for User {
+    fn before_destroy(user: User) -> Vec<sql.Query> {
+        [sql"INSERT INTO audit(event) VALUES(${"before_destroy"})"]
+    }
+    fn after_destroy(user: User) -> Vec<sql.Query> {
+        [sql"INSERT INTO audit(event) VALUES(${"after_destroy"})"]
+    }
+}
+
+test "record callback save and destroy track state" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL); CREATE TABLE audit(event TEXT NOT NULL)")?
+        let record = Record.new(User { id: 1, email: "ada" })
+        assert record.save_with_callbacks()? is .Saved(_)
+        assert record.state() == .Persisted
+        assert record.destroy()? == 1
+        assert record.state() == .Destroyed
+        assert count("users")? == 0
+        assert count("audit")? == 4
+        assert (try record.destroy()) is .Err(_)
+    }
+}
+
+test "destroy callback failure rolls back the delete" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL); CREATE TABLE audit(event TEXT NOT NULL CHECK(event <> 'after_destroy')); INSERT INTO users VALUES(1, 'ada')")?
+        let record = Record.persisted(User { id: 1, email: "ada" })
+        assert (try record.destroy()) is .Err(_)
+        assert record.state() == .Persisted
+        assert count("users")? == 1
+        assert count("audit")? == 0
+    }
+}
+
+test "model naming handles namespaces acronyms and common inflections" {
+    assert model_identifier("BookClub")? == "book_club"
+    assert model_identifier("Book.Order")? == "book_order"
+    assert model_identifier("APIClient")? == "api_client"
+    assert table_name("Person")? == "people"
+    assert table_name("Box")? == "boxes"
+    assert table_name("Category")? == "categories"
+    assert table_name("Toy")? == "toys"
+    assert table_name("BookClub")? == "book_clubs"
+    let relation = Relation.for_model("BookClub")?
+    assert relation.query()?.build(.Sqlite)?.0.contains("book_clubs")
+    assert (try table_name("Book;DROP")) is .Err(_)
+    assert (try table_name("Book..Order")) is .Err(_)
+}
+
+test "rollback created table checks version and checksum atomically" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        let migration = sql.Migration { version: 1, name: "users", up: "CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL)" }
+        let items: Vec<sql.Migration> = [migration.clone()]
+        assert migrate(items)? == 1
+        let changed = sql.Migration { version: 1, name: "users", up: "CREATE TABLE other(id INTEGER)" }
+        assert (try rollback_created_table(changed, "users")) is .Err(_)
+        assert count("users")? == 0
+        assert (try rollback_created_table(migration, "users; DROP TABLE schema_migrations")) is .Err(_)
+        assert count("users")? == 0
+        rollback_created_table(migration, "users")?
+        assert (try count("users")) is .Err(_)
+        assert migrate(items)? == 1
+    }
+}
+
+@derive(sql.Row)
+priv struct UnsafeUpdate {
+    priv id: i64,
+    priv email: str,
+}
+
+impl Model for UnsafeUpdate {
+    fn validate(user: UnsafeUpdate) -> Errors { Errors.new() }
+    fn insert_query(user: UnsafeUpdate) -> sql.Query {
+        sql"INSERT INTO users(id, email) VALUES(${user.id}, ${user.email})"
+    }
+    fn update_query(user: UnsafeUpdate) -> sql.Query {
+        sql"UPDATE users SET email = ${user.email} WHERE id = ${user.id}"
+    }
+}
+impl ReturningModel for UnsafeUpdate {
+    fn insert_returning(user: UnsafeUpdate) -> sql.Query {
+        sql"INSERT INTO users(id, email) VALUES(${user.id}, ${user.email}) RETURNING id, email"
+    }
+    fn update_returning(user: UnsafeUpdate) -> sql.Query {
+        sql"UPDATE users SET email = ${user.email} RETURNING id, email"
+    }
+}
+
+test "returning rolls back an update that returns multiple rows" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL); INSERT INTO users VALUES(1, 'one'); INSERT INTO users VALUES(2, 'two')")?
+        let record = Record.persisted(UnsafeUpdate { id: 1, email: "changed" })
+        assert (try record.save_returning()) is .Err(_)
+        assert where_text<User>("users", "email", "changed")?.is_empty()
+        assert find_required<User>("users", "id", 1)?.email == "one"
+        assert find_required<User>("users", "id", 2)?.email == "two"
+    }
+}
+
+@derive(sql.Row)
+priv struct TimedUser {
+    priv id: i64,
+    priv email: str,
+    priv created_at: str,
+    priv updated_at: str,
+}
+impl Model for TimedUser {
+    fn validate(user: TimedUser) -> Errors {
+        let errors = Errors.new()
+        errors.presence("email", user.email)
+        errors
+    }
+    fn insert_query(user: TimedUser) -> sql.Query {
+        sql"INSERT INTO timed_users(id,email,created_at,updated_at) VALUES(${user.id},${user.email},${user.created_at},${user.updated_at})"
+    }
+    fn update_query(user: TimedUser) -> sql.Query {
+        sql"UPDATE timed_users SET email=${user.email}, updated_at=${user.updated_at} WHERE id=${user.id}"
+    }
+}
+impl TimestampedModel for TimedUser {
+    fn with_timestamps(user: TimedUser, now: str, is_new: bool) -> TimedUser {
+        TimedUser {
+            id: user.id,
+            email: user.email.clone(),
+            created_at: if is_new { now.clone() } else { user.created_at.clone() },
+            updated_at: now.clone(),
+        }
+    }
+}
+
+test "timestamped save sets UTC fields without mutating an invalid record" {
+    provide { std.sys.Clock.Fixed, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE timed_users(id INTEGER PRIMARY KEY, email TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")?
+        let record = Record.new(TimedUser { id: 1, email: "", created_at: "", updated_at: "" })
+        assert record.save_timestamped()? is .Invalid(_)
+        assert record.value.created_at == ""
+        record.value.email = "ada"
+        assert record.save_timestamped()? is .Saved(_)
+        assert !record.value.created_at.is_empty()
+        assert record.value.created_at == record.value.updated_at
+        let created = record.value.created_at.clone()
+        record.value.email = "grace"
+        assert record.save_timestamped()? is .Saved(_)
+        assert record.value.created_at == created
+        assert count("timed_users")? == 1
+    }
+}
+
+test "migration rollback rejects out of order and missing table" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        let first = sql.Migration { version: 1, name: "first", up: "CREATE TABLE first_table(id INTEGER PRIMARY KEY)" }
+        let second = sql.Migration { version: 2, name: "second", up: "CREATE TABLE second_table(id INTEGER PRIMARY KEY)" }
+        let migrations: Vec<sql.Migration> = [first.clone(), second.clone()]
+        assert migrate(migrations)? == 2
+        assert (try rollback_created_table(first, "first_table")) is .Err(_)
+        assert (try rollback_created_table(second, "does_not_exist")) is .Err(_)
+        assert count("schema_migrations")? == 2
+        rollback_created_table(second, "second_table")?
+        assert count("schema_migrations")? == 1
+        rollback_created_table(first, "first_table")?
+        assert count("schema_migrations")? == 0
+    }
+}
+
+test "relation count respects filters and limit" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL); INSERT INTO posts VALUES(1, 1, 'a'); INSERT INTO posts VALUES(2, 1, 'b'); INSERT INTO posts VALUES(3, 2, 'c')")?
+        let all_posts = Relation.new("posts")
+        assert all_posts.count()? == 3
+        let empty = has_many("posts", "user_id", 999)
+        assert empty.count()? == 0
+        let multiple = has_many("posts", "user_id", 1)
+        multiple.where_text("title", "a")
+        assert multiple.count()? == 1
+        let invalid = has_many("posts", "invalid;drop", 1)
+        assert (try invalid.count()) is .Err(_)
+        let scoped = has_many("posts", "user_id", 1)
+        assert scoped.count()? == 2
+        assert scoped.exists()?
+        scoped.limit(1)
+        assert scoped.count()? == 1
+        scoped.limit(0)
+        assert !scoped.exists()?
+    }
+}
+
+test "migration DSL builds and creates tables" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        let b = TableBuilder.new("widgets")
+        b.id()
+        b.column("email", "TEXT", false, true, .None)
+        b.integer("user_id")
+        b.timestamps()
+        let ddl = b.to_sql(sql.Dialect.Sqlite)?
+        assert ddl.contains("CREATE TABLE \"widgets\"")
+        assert ddl.contains("\"id\" INTEGER NOT NULL PRIMARY KEY")
+        assert ddl.contains("\"email\" TEXT NOT NULL UNIQUE")
+        assert ddl.contains("\"user_id\" INTEGER")
+        assert ddl.contains("\"created_at\" TEXT")
+        assert ddl.contains("\"updated_at\" TEXT")
+        let built = TableBuilder.new("widgets")
+        built.id()
+        built.column("email", "TEXT", false, true, .None)
+        built.integer("user_id")
+        built.timestamps()
+        create_built_table(built)?
+        let row_id = 1i64
+        let email = "ada@example.com"
+        let uid = 7i64
+        assert sql"INSERT INTO widgets(id, email, user_id) VALUES($row_id, $email, $uid)".exec()? == 1
+        assert count("widgets")? == 1
+        let dup = sql"INSERT INTO widgets(id, email, user_id) VALUES($row_id, $email, $uid)"
+        assert (try dup.exec()) is .Err(_)
+        let mysql_b = TableBuilder.new("widgets")
+        mysql_b.string("name")
+        let mysql_ddl = mysql_b.to_sql(sql.Dialect.Mysql)?
+        assert mysql_ddl.contains("`widgets`")
+        assert mysql_ddl.contains("`name` TEXT")
+    }
+}
+
+test "migration DSL renders and creates indexes" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE widgets(id INTEGER PRIMARY KEY, email TEXT NOT NULL, user_id INTEGER)")?
+        let cols: Vec<str> = ["user_id"]
+        let plain = index_sql("widgets", "idx_widgets_user", cols, false, sql.Dialect.Sqlite)?
+        assert plain == "CREATE INDEX \"idx_widgets_user\" ON \"widgets\" (\"user_id\")"
+        let unique = index_sql("widgets", "idx_widgets_email", ["email"], true, sql.Dialect.Sqlite)?
+        assert unique == "CREATE UNIQUE INDEX \"idx_widgets_email\" ON \"widgets\" (\"email\")"
+        create_index("widgets", "idx_widgets_user", cols, false)?
+        let bad = try index_sql("widgets", "idx;drop", cols, false, sql.Dialect.Sqlite)
+        assert bad is .Err(_)
+    }
+}
+
+test "add_column extends tables with defaults" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE widgets(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+        let row_id = 1i64
+        let first = "a"
+        let _ = sql"INSERT INTO widgets(id, name) VALUES($row_id, $first)".exec()?
+        add_column("widgets", "quantity", "INTEGER", true, .None)?
+        add_column("widgets", "status", "TEXT", false, .Some("active"))?
+        let quantity = sql"SELECT quantity FROM widgets WHERE id = $row_id".scalar_opt<i64>()?
+        assert quantity.is_none()
+        assert sql"SELECT status FROM widgets WHERE id = $row_id".scalar<str>()? == "active"
+        let new_id = 2i64
+        let second = "b"
+        let _ = sql"INSERT INTO widgets(id, name, status) VALUES($new_id, $second, 'draft')".exec()?
+        assert sql"SELECT status FROM widgets WHERE id = $new_id".scalar<str>()? == "draft"
+        let ddl = add_column_sql("widgets", "extra", "INTEGER", true, .None, sql.Dialect.Sqlite)?
+        assert ddl == "ALTER TABLE \"widgets\" ADD COLUMN \"extra\" INTEGER"
+    }
+}
+
+test "remove_column drops columns and keeps the rest" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE widgets(id INTEGER PRIMARY KEY, name TEXT NOT NULL, legacy TEXT)")?
+        let row_id = 1i64
+        let name = "a"
+        let legacy = "old"
+        let _ = sql"INSERT INTO widgets(id, name, legacy) VALUES($row_id, $name, $legacy)".exec()?
+        remove_column("widgets", "legacy")?
+        assert sql"SELECT name FROM widgets WHERE id = $row_id".scalar<str>()? == "a"
+        let ddl = remove_column_sql("widgets", "legacy", sql.Dialect.Postgres)?
+        assert ddl == "ALTER TABLE \"widgets\" DROP COLUMN \"legacy\""
+    }
+}
+
+test "rename_table and rename_column preserve data" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE widgets(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+        let row_id = 1i64
+        let name = "a"
+        let _ = sql"INSERT INTO widgets(id, name) VALUES($row_id, $name)".exec()?
+        rename_table("widgets", "gadgets")?
+        rename_column("gadgets", "name", "label")?
+        assert sql"SELECT label FROM gadgets WHERE id = $row_id".scalar<str>()? == "a"
+        assert sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'widgets'".scalar<i64>()? == 0
+        let ddl = rename_column_sql("gadgets", "label", "name", sql.Dialect.Sqlite)?
+        assert ddl == "ALTER TABLE \"gadgets\" RENAME COLUMN \"label\" TO \"name\""
+    }
+}
+
+test "set_column_null toggles the NOT NULL constraint" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE widgets(id INTEGER PRIMARY KEY, name TEXT)")?
+        set_column_null("widgets", "name", true)?
+        let null_id = 1i64
+        let null_insert = sql"INSERT INTO widgets(id, name) VALUES($null_id, NULL)"
+        assert (try null_insert.exec()) is .Err(_)
+        let ok_id = 2i64
+        let ok_name = "b"
+        let _ = sql"INSERT INTO widgets(id, name) VALUES($ok_id, $ok_name)".exec()?
+        set_column_null("widgets", "name", false)?
+        let _ = sql"INSERT INTO widgets(id, name) VALUES($null_id, NULL)".exec()?
+        assert count("widgets")? == 2
+        let ddl = set_column_null_sql("widgets", "name", true, sql.Dialect.Sqlite)?
+        assert ddl == "ALTER TABLE \"widgets\" ALTER COLUMN \"name\" SET NOT NULL"
+    }
+}
+
+test "remove_index drops an index by name" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE widgets(id INTEGER PRIMARY KEY, user_id INTEGER)")?
+        let cols: Vec<str> = ["user_id"]
+        create_index("widgets", "idx_widgets_user", cols, false)?
+        remove_index("idx_widgets_user")?
+        assert sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_widgets_user'".scalar<i64>()? == 0
+        create_index("widgets", "idx_widgets_user", cols, false)?
+        let ddl = remove_index_sql("idx_widgets_user", sql.Dialect.Postgres)?
+        assert ddl == "DROP INDEX \"idx_widgets_user\""
+    }
+}
+
+test "add_reference adds a column and an index" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE widgets(id INTEGER PRIMARY KEY)")?
+        add_reference("widgets", "user")?
+        let row_id = 1i64
+        let uid = 7i64
+        let _ = sql"INSERT INTO widgets(id, user_id) VALUES($row_id, $uid)".exec()?
+        assert sql"SELECT user_id FROM widgets WHERE id = $row_id".scalar<i64>()? == 7
+        assert sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_widgets_on_user_id'".scalar<i64>()? == 1
+    }
+}
+
+test "create_join_table builds a HABTM table" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        let ddl = create_join_table_sql("products", "categories", .None, sql.Dialect.Sqlite)?
+        assert ddl.contains("CREATE TABLE \"categories_products\"")
+        assert ddl.contains("\"categories_id\" INTEGER NOT NULL")
+        assert ddl.contains("\"products_id\" INTEGER NOT NULL")
+        create_join_table("products", "categories", .None)?
+        let cid = 1i64
+        let pid = 2i64
+        let _ = sql"INSERT INTO categories_products(categories_id, products_id) VALUES($cid, $pid)".exec()?
+        assert count("categories_products")? == 1
+        create_join_table("users", "roles", .Some("custom_links"))?
+        assert sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'custom_links'".scalar<i64>()? == 1
+    }
+}
+
+test "reversible migrations roll back and re-apply" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        let create_up = "CREATE TABLE widgets(id INTEGER PRIMARY KEY, name TEXT NOT NULL)"
+        let create_down: Vec<str> = ["DROP TABLE widgets"]
+        let add_up = "ALTER TABLE widgets ADD COLUMN status TEXT NOT NULL DEFAULT 'draft'"
+        let add_down: Vec<str> = ["ALTER TABLE widgets DROP COLUMN status"]
+        let migrations: Vec<ReversibleMigration> = [
+            ReversibleMigration { version: 1, name: "create_widgets", up: create_up, down: create_down },
+            ReversibleMigration { version: 2, name: "add_status", up: add_up, down: add_down },
+        ]
+        assert migrate_reversible(migrations)? == 2
+        let row_id = 1i64
+        let name = "a"
+        let _ = sql"INSERT INTO widgets(id, name) VALUES($row_id, $name)".exec()?
+        assert sql"SELECT status FROM widgets WHERE id = $row_id".scalar<str>()? == "draft"
+        let applied = applied_versions()?
+        assert applied.len() == 2
+        assert applied[0] == 1 && applied[1] == 2
+        let future: Vec<sql.Migration> = [sql.Migration { version: 3, name: "future", up: "SELECT 1" }]
+        let pending = pending_versions(future)?
+        assert pending.len() == 1
+        assert pending[0] == 3
+        assert rollback_last(migrations)? == 2
+        assert sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'widgets'".scalar<i64>()? == 1
+        let applied = applied_versions()?
+        assert applied.len() == 1
+        assert applied[0] == 1
+        assert migrate_reversible(migrations)? == 1
+        let applied = applied_versions()?
+        assert applied.len() == 2
+        assert sql"SELECT status FROM widgets WHERE id = $row_id".scalar<str>()? == "draft"
+    }
+}
+
+test "rollback_steps reverts the newest migrations and verifies checksums" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        let m1 = ReversibleMigration { version: 1, name: "create_widgets", up: "CREATE TABLE widgets(id INTEGER PRIMARY KEY)", down: ["DROP TABLE widgets"] }
+        let m2 = ReversibleMigration { version: 2, name: "add_email", up: "ALTER TABLE widgets ADD COLUMN email TEXT", down: ["ALTER TABLE widgets DROP COLUMN email"] }
+        let migrations: Vec<ReversibleMigration> = [m1.clone(), m2]
+        assert migrate_reversible(migrations)? == 2
+        assert rollback_steps(migrations, 2u64)? == 2
+        assert sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'widgets'".scalar<i64>()? == 0
+        let applied = applied_versions()?
+        assert applied.len() == 0
+        assert (try rollback_last(migrations)) is .Err(_)
+        assert migrate_reversible(migrations)? == 2
+        let drifted = ReversibleMigration { version: 2, name: "add_email", up: "ALTER TABLE widgets ADD COLUMN email TEXT NOT NULL", down: ["ALTER TABLE widgets DROP COLUMN email"] }
+        let drifted_list: Vec<ReversibleMigration> = [m1, drifted]
+        assert (try rollback_steps(drifted_list, 1u64)) is .Err(_)
+    }
+}
+
+test "schema_dump reports stored table and index DDL" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE widgets(id INTEGER PRIMARY KEY, name TEXT NOT NULL)")?
+        let cols: Vec<str> = ["name"]
+        create_index("widgets", "idx_widgets_name", cols, false)?
+        let dump = schema_dump()?
+        assert dump.len() == 2
+        assert dump[0].kind == "table"
+        assert dump[0].name == "widgets"
+        assert dump[0].sql.contains("CREATE TABLE")
+        assert dump[1].kind == "index"
+        assert dump[1].name == "idx_widgets_name"
+    }
+}
+
+test "TableBuilder supports references, polymorphic references and composite keys" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        let b = TableBuilder.new("taggings")
+        b.references("tag", "tags")
+        b.polymorphic_references("owner")
+        let ddl = b.to_sql(sql.Dialect.Sqlite)?
+        assert ddl.contains("\"tag_id\" INTEGER REFERENCES tags(id)")
+        assert ddl.contains("\"owner_type\" TEXT")
+        assert ddl.contains("\"owner_id\" INTEGER")
+        let c = TableBuilder.new("memberships")
+        c.integer("group_id")
+        c.integer("user_id")
+        c.primary_key(["group_id", "user_id"])
+        let cddl = c.to_sql(sql.Dialect.Sqlite)?
+        assert cddl.contains("PRIMARY KEY (\"group_id\", \"user_id\")")
+        create_built_table(c)?
+        let gid = 1i64
+        let uid = 2i64
+        let _ = sql"INSERT INTO memberships(group_id, user_id) VALUES($gid, $uid)".exec()?
+        assert count("memberships")? == 1
+        let t = TableBuilder.new("tags")
+        t.id()
+        create_built_table(t)?
+        let tag_id = 1i64
+        let _ = sql"INSERT INTO tags(id) VALUES($tag_id)".exec()?
+        let b2 = TableBuilder.new("comments")
+        b2.id()
+        b2.references("tag", "tags")
+        create_built_table(b2)?
+        let cid = 1i64
+        let tid = 1i64
+        let _ = sql"INSERT INTO comments(id, tag_id) VALUES($cid, $tid)".exec()?
+        assert count("comments")? == 1
+        let orphan = sql"INSERT INTO comments(id, tag_id) VALUES(9, 99)"
+        assert (try orphan.exec()) is .Err(_)
+    }
+}
+
+test "absence, acceptance and confirmation validators" {
+    let errors = Errors.new()
+    errors.absence("phone", "   ")
+    assert errors.is_empty()
+    errors.absence("phone", "555")
+    assert errors.count() == 1
+    assert errors.full_messages()[0] == "phone must be blank"
+    errors.acceptance("terms", false)
+    assert errors.count() == 2
+    assert errors.full_messages()[1] == "terms must be accepted"
+    errors.acceptance("terms", true)
+    assert errors.count() == 2
+    errors.confirmation("email", "a@b.co", "a@b.com")
+    assert errors.count() == 3
+    assert errors.full_messages()[2] == "email doesn't match confirmation"
+    errors.confirmation("email", "a@b.co", "a@b.co")
+    assert errors.count() == 3
+}
+
+test "inclusion and exclusion check membership for strings and integers" {
+    let errors = Errors.new()
+    let sizes: Vec<str> = ["small", "medium", "large"]
+    errors.inclusion("size", "xl", sizes)
+    assert errors.count() == 1
+    assert errors.full_messages()[0] == "size is not included in the list"
+    errors.inclusion("size", "medium", sizes)
+    assert errors.count() == 1
+    let levels: Vec<i64> = [1, 2, 3]
+    errors.exclusion("level", 2, levels)
+    assert errors.count() == 2
+    assert errors.full_messages()[1] == "level is reserved"
+    errors.exclusion("level", 9, levels)
+    assert errors.count() == 2
+    assert errors.field_errors("size").len() == 1
+    assert errors.field_errors("level").len() == 1
+    errors.clear()
+    assert errors.is_empty()
+}
+
+test "length_is checks exact byte length" {
+    let errors = Errors.new()
+    errors.length_is("code", "abc", 3)
+    assert errors.is_empty()
+    errors.length_is("code", "ab", 3)
+    assert errors.count() == 1
+    assert errors.full_messages()[0] == "code is the wrong length (should be 3 bytes)"
+}
+
+test "numericality validators compare integers and format messages" {
+    let errors = Errors.new()
+    errors.greater_than("points", 5, 5)
+    assert errors.count() == 1
+    assert errors.full_messages()[0] == "points must be greater than 5"
+    errors.greater_than("points", 6, 5)
+    assert errors.count() == 1
+    errors.greater_than_or_equal_to("points", 5, 5)
+    assert errors.count() == 1
+    errors.less_than("points", 5, 5)
+    assert errors.count() == 2
+    assert errors.full_messages()[1] == "points must be less than 5"
+    errors.less_than_or_equal_to("points", 6, 5)
+    assert errors.count() == 3
+    assert errors.full_messages()[2] == "points must be less than or equal to 5"
+    errors.equal_to("points", 5, 5)
+    assert errors.count() == 3
+    errors.other_than("points", 5, 5)
+    assert errors.count() == 4
+    assert errors.full_messages()[3] == "points must be other than 5"
+    errors.odd("points", 4)
+    assert errors.count() == 5
+    assert errors.full_messages()[4] == "points must be odd"
+    errors.even("points", 3)
+    assert errors.count() == 6
+    assert errors.full_messages()[5] == "points must be even"
+    errors.odd("points", 7)
+    errors.even("points", 8)
+    assert errors.count() == 6
+}
+
+test "scoped uniqueness limits the check to matching rows" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL)")?
+        let scope_1: Vec<UniqueScope> = [UniqueScope { column: "user_id", value: sql.int(1) }]
+        let rule_1: Vec<UniqueRule> = [UniqueRule { column: "title", value: sql.text("Intro"), exclude_id: .None, scopes: scope_1 }]
+        assert save_unique(Post { id: 1, user_id: 1, title: "Intro" }, .New, "posts", rule_1)? is .Saved(_)
+        let scope_2: Vec<UniqueScope> = [UniqueScope { column: "user_id", value: sql.int(2) }]
+        let rule_2: Vec<UniqueRule> = [UniqueRule { column: "title", value: sql.text("Intro"), exclude_id: .None, scopes: scope_2 }]
+        assert save_unique(Post { id: 2, user_id: 2, title: "Intro" }, .New, "posts", rule_2)? is .Saved(_)
+        let dup: Vec<UniqueRule> = [UniqueRule { column: "title", value: sql.text("Intro"), exclude_id: .None, scopes: [UniqueScope { column: "user_id", value: sql.int(2) }] }]
+        assert save_unique(Post { id: 3, user_id: 2, title: "Intro" }, .New, "posts", dup)? is .Invalid(_)
+        assert count("posts")? == 2
+    }
+}
+
+test "save_unchecked writes without validating" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL)")?
+        let rec = Record.new(User { id: 1, email: "" })
+        assert rec.save()? is .Invalid(_)
+        assert rec.state() == .New
+        assert rec.save_unchecked()? is .Saved(_)
+        assert rec.state() == .Persisted
+        assert find<User>("users", 1)?.is_some()
+    }
+}
+
+priv struct LifecycleUser {
+    priv id: i64,
+    priv email: str,
+    priv role: str,
+    priv trace: Vec<str>,
+}
+
+impl Model for LifecycleUser {
+    fn validate(user: LifecycleUser) -> Errors {
+        let errors = Errors.new()
+        errors.presence("email", user.email)
+        errors
+    }
+    fn insert_query(user: LifecycleUser) -> sql.Query {
+        sql"INSERT INTO lifecycle_users(id, email, role) VALUES(${user.id}, ${user.email}, ${user.role})"
+    }
+    fn update_query(user: LifecycleUser) -> sql.Query {
+        sql"UPDATE lifecycle_users SET email = ${user.email}, role = ${user.role} WHERE id = ${user.id}"
+    }
+}
+
+impl DeletableModel for LifecycleUser {
+    fn delete_query(user: LifecycleUser) -> sql.Query {
+        sql"DELETE FROM lifecycle_users WHERE id = ${user.id}"
+    }
+}
+
+impl LifecycleModel for LifecycleUser {
+    fn before_validation(model: LifecycleUser) -> Option<Self> fails { CallbackAbort } {
+        let trace = model.trace.clone()
+        trace.push("before_validation")
+        .Some(LifecycleUser { id: model.id, email: model.email.trim(), role: model.role.clone(), trace })
+    }
+    fn before_save(model: LifecycleUser) -> Option<Self> fails { CallbackAbort } {
+        if model.role == "halt" { fail CallbackAbort { message: "halted by hook" } }
+        let trace = model.trace.clone()
+        trace.push("before_save")
+        .Some(LifecycleUser { id: model.id, email: model.email.clone(), role: model.role.clone(), trace })
+    }
+    fn after_save(model: LifecycleUser) -> Option<Self> {
+        let trace = model.trace.clone()
+        trace.push("after_save")
+        .Some(LifecycleUser { id: model.id, email: model.email.clone(), role: model.role.clone(), trace })
+    }
+    fn before_create(model: LifecycleUser) -> Option<Self> fails { CallbackAbort } {
+        let trace = model.trace.clone()
+        trace.push("before_create")
+        .Some(LifecycleUser { id: model.id, email: model.email.clone(), role: model.role.clone(), trace })
+    }
+    fn after_create(model: LifecycleUser) -> Option<Self> {
+        let trace = model.trace.clone()
+        trace.push("after_create")
+        .Some(LifecycleUser { id: model.id, email: model.email.clone(), role: model.role.clone(), trace })
+    }
+    fn before_update(model: LifecycleUser) -> Option<Self> fails { CallbackAbort } {
+        let trace = model.trace.clone()
+        trace.push("before_update")
+        .Some(LifecycleUser { id: model.id, email: model.email.clone(), role: model.role.clone(), trace })
+    }
+    fn after_update(model: LifecycleUser) -> Option<Self> {
+        let trace = model.trace.clone()
+        trace.push("after_update")
+        .Some(LifecycleUser { id: model.id, email: model.email.clone(), role: model.role.clone(), trace })
+    }
+    fn before_destroy(model: LifecycleUser) -> Option<Self> fails { CallbackAbort } {
+        if model.role == "locked" { fail CallbackAbort { message: "cannot destroy locked record" } }
+        let trace = model.trace.clone()
+        trace.push("before_destroy")
+        .Some(LifecycleUser { id: model.id, email: model.email.clone(), role: model.role.clone(), trace })
+    }
+}
+
+test "lifecycle create runs hooks in Rails order and adopts the final model" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE lifecycle_users(id INTEGER PRIMARY KEY, email TEXT NOT NULL, role TEXT NOT NULL)")?
+        let record = Record.new(LifecycleUser { id: 1, email: "  ada@example.com  ", role: "", trace: [] })
+        assert record.save_lifecycle()? is .Saved(_)
+        assert record.state() == .Persisted
+        let trail = std.text.join(record.value.trace, ",")
+        assert trail == "before_validation,before_save,before_create,after_create,after_save"
+        assert record.value.email == "ada@example.com"
+        assert sql"SELECT email FROM lifecycle_users WHERE id = 1".scalar<str>()? == "ada@example.com"
+    }
+}
+
+test "lifecycle update runs update hooks and not create hooks" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE lifecycle_users(id INTEGER PRIMARY KEY, email TEXT NOT NULL, role TEXT NOT NULL)")?
+        let seed = 1i64
+        let seeded = "ada@example.com"
+        let _ = sql"INSERT INTO lifecycle_users(id, email, role) VALUES($seed, $seeded, 'admin')".exec()?
+        let record = Record.persisted(LifecycleUser { id: 1, email: "ada@example.com", role: "admin", trace: [] })
+        assert record.save_lifecycle()? is .Saved(_)
+        let trail = std.text.join(record.value.trace, ",")
+        assert trail == "before_validation,before_save,before_update,after_update,after_save"
+        assert sql"SELECT role FROM lifecycle_users WHERE id = 1".scalar<str>()? == "admin"
+    }
+}
+
+test "lifecycle validation failure skips write hooks and keeps the record" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE lifecycle_users(id INTEGER PRIMARY KEY, email TEXT NOT NULL, role TEXT NOT NULL)")?
+        let record = Record.new(LifecycleUser { id: 1, email: "   ", role: "", trace: [] })
+        assert record.save_lifecycle()? is .Invalid(_)
+        let trail = std.text.join(record.value.trace, ",")
+        assert trail == "before_validation"
+        assert record.state() == .New
+        assert sql"SELECT COUNT(*) FROM lifecycle_users".scalar<i64>()? == 0
+    }
+}
+
+@derive(sql.Row)
+priv struct Attachment {
+    priv id: i64,
+    priv owner_type: str,
+    priv owner_id: i64,
+    priv name: str,
+}
+
+test "belongs_to_required resolves present parents and fails on missing ones" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL)")?
+        let _ = User.insert(User { id: 1, email: "ada@example.com" })?
+        let author = belongs_to_required<User>("users", "id", 1)?
+        assert author.email == "ada@example.com"
+        assert (try belongs_to_required<User>("users", "id", 99)) is .Err(_)
+    }
+}
+
+test "has_one_through resolves a single join-table target" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL); CREATE TABLE memberships(user_id INTEGER NOT NULL, post_id INTEGER NOT NULL)")?
+        let _ = Post.insert(Post { id: 2, user_id: 1, title: "First" })?
+        sql.exec_script("INSERT INTO memberships(user_id, post_id) VALUES(1,2)")?
+        match has_one_through<Post>("posts", "id", "memberships", "post_id", "user_id", 1)? {
+            .Some(post) => assert post.id == 2,
+            .None => assert false,
+        }
+        assert has_one_through<Post>("posts", "id", "memberships", "post_id", "user_id", 9)?.is_none()
+    }
+}
+
+test "polymorphic helpers filter by owner type and id" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE attachments(id INTEGER PRIMARY KEY, owner_type TEXT NOT NULL, owner_id INTEGER NOT NULL, name TEXT NOT NULL)")?
+        let first = 1i64
+        let post_type = "Post"
+        let user_type = "User"
+        let img = "img1"
+        let avatar = "avatar"
+        let img2 = "img2"
+        let _ = sql"INSERT INTO attachments(id, owner_type, owner_id, name) VALUES(1, $post_type, $first, $img)".exec()?
+        let _ = sql"INSERT INTO attachments(id, owner_type, owner_id, name) VALUES(2, $user_type, $first, $avatar)".exec()?
+        let _ = sql"INSERT INTO attachments(id, owner_type, owner_id, name) VALUES(3, $post_type, 2, $img2)".exec()?
+        let post_one = polymorphic_has_many("attachments", "owner_type", "owner_id", "Post", 1)
+        assert post_one.all<Attachment>()?.len() == 1
+        match polymorphic_has_one<Attachment>("attachments", "owner_type", "owner_id", "Post", 1)? {
+            .Some(att) => assert att.name == "img1",
+            .None => assert false,
+        }
+        assert polymorphic_has_one<Attachment>("attachments", "owner_type", "owner_id", "Post", 3)?.is_none()
+        let scoped = polymorphic_has_many("attachments", "owner_type", "owner_id", "Post", 1)
+        Relation.where_like(mut scoped, "name", "img%")
+        assert scoped.all<Attachment>()?.len() == 1
+    }
+}
+
+test "nullify clears foreign keys across a filtered relation" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER, title TEXT NOT NULL)")?
+        let owner = 1i64
+        let other = 2i64
+        let first = "First"
+        let second = "Second"
+        let _ = sql"INSERT INTO posts(id, user_id, title) VALUES(1, $owner, $first)".exec()?
+        let _ = sql"INSERT INTO posts(id, user_id, title) VALUES(2, $owner, $second)".exec()?
+        let _ = sql"INSERT INTO posts(id, user_id, title) VALUES(3, $other, 'Third')".exec()?
+        assert nullify(has_many("posts", "user_id", 1), "user_id")? == 2
+        assert sql"SELECT user_id FROM posts WHERE id = 1".scalar_opt<i64>()?.is_none()
+        assert sql"SELECT user_id FROM posts WHERE id = 3".scalar_opt<i64>()?.is_some()
+    }
+}
+
+test "lifecycle abort halts the save with a base error and leaves the record" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE lifecycle_users(id INTEGER PRIMARY KEY, email TEXT NOT NULL, role TEXT NOT NULL)")?
+        let record = Record.new(LifecycleUser { id: 1, email: "ada@example.com", role: "halt", trace: [] })
+        match record.save_lifecycle()? {
+            .Invalid(errors) => {
+                let messages = Errors.field_errors(errors, "base")
+                assert messages.len() == 1
+                assert messages[0] == "halted by hook"
+            },
+            .Saved(_) => assert false,
+        }
+        assert record.state() == .New
+        assert record.value.role == "halt"
+        assert record.value.trace.len() == 0
+        assert sql"SELECT COUNT(*) FROM lifecycle_users".scalar<i64>()? == 0
+    }
+}
+
+test "lifecycle destroy runs hooks and propagates aborts" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE lifecycle_users(id INTEGER PRIMARY KEY, email TEXT NOT NULL, role TEXT NOT NULL)")?
+        let seed = 1i64
+        let seeded = "ada@example.com"
+        let locked = "locked"
+        let _ = sql"INSERT INTO lifecycle_users(id, email, role) VALUES($seed, $seeded, $locked)".exec()?
+        let record = Record.persisted(LifecycleUser { id: 1, email: "ada@example.com", role: "locked", trace: [] })
+        let outcome: str = try {
+            let _ = record.destroy_lifecycle()?
+            "destroyed"
+        } catch {
+            CallbackAbort { message } => message,
+            _ => ?
+        }
+        assert outcome == "cannot destroy locked record"
+        assert record.state() == .Persisted
+        assert record.value.trace.len() == 0
+        assert sql"SELECT COUNT(*) FROM lifecycle_users".scalar<i64>()? == 1
+        let unlocked = Record.persisted(LifecycleUser { id: 1, email: "ada@example.com", role: "admin", trace: [] })
+        assert unlocked.destroy_lifecycle()? == 1
+        assert unlocked.state() == .Destroyed
+        assert sql"SELECT COUNT(*) FROM lifecycle_users".scalar<i64>()? == 0
+    }
+}
+
+@derive(sql.Row)
+priv struct PostCount {
+    priv user_id: i64,
+    priv total: i64,
+}
+
+test "relation offset pages results and requires a limit" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL)")?
+        let _ = sql"INSERT INTO posts(id, user_id, title) VALUES(1, 1, 'First')".exec()?
+        let _ = sql"INSERT INTO posts(id, user_id, title) VALUES(2, 1, 'Second')".exec()?
+        let _ = sql"INSERT INTO posts(id, user_id, title) VALUES(3, 1, 'Third')".exec()?
+        let page = Relation.new("posts")
+        page.order_asc("id")
+        page.offset(1)
+        page.limit(1)
+        let rows = page.all<Post>()?
+        assert rows.len() == 1
+        assert rows[0].id == 2
+        assert page.count()? == 1
+        let bare = Relation.new("posts")
+        bare.offset(1)
+        assert (try Relation.query(bare)) is .Err(_)
+    }
+}
+
+test "where_between filters an inclusive range" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL)")?
+        let _ = sql"INSERT INTO posts(id, user_id, title) VALUES(1, 1, 'First')".exec()?
+        let _ = sql"INSERT INTO posts(id, user_id, title) VALUES(2, 1, 'Second')".exec()?
+        let _ = sql"INSERT INTO posts(id, user_id, title) VALUES(3, 1, 'Third')".exec()?
+        let middle = Relation.new("posts")
+        middle.where_between("id", 2i64, 3i64)
+        assert middle.all<Post>()?.len() == 2
+        let whole = Relation.new("posts")
+        whole.where_between("id", 1i64, 3i64)
+        assert whole.all<Post>()?.len() == 3
+        let empty = Relation.new("posts")
+        empty.where_between("id", 9i64, 10i64)
+        assert empty.all<Post>()?.is_empty()
+    }
+}
+
+test "pluck loads one typed column with ordering and limit" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL)")?
+        let _ = User.insert(User { id: 1, email: "ada@example.com" })?
+        let _ = User.insert(User { id: 2, email: "grace@example.com" })?
+        let _ = User.insert(User { id: 3, email: "alan@example.com" })?
+        let by_email = Relation.new("users")
+        by_email.order_asc("email")
+        let emails = Relation.pluck<str>(by_email, "email")?
+        assert emails.len() == 3
+        assert emails[0] == "ada@example.com"
+        assert emails[1] == "alan@example.com"
+        assert emails[2] == "grace@example.com"
+        let two = Relation.new("users")
+        two.order_asc("id")
+        two.limit(2)
+        let ids = Relation.pluck<i64>(two, "id")?
+        assert ids.len() == 2
+        assert ids[0] == 1
+        let paged = Relation.new("users")
+        paged.order_asc("id")
+        paged.offset(1)
+        paged.limit(1)
+        let paged_ids = Relation.pluck<i64>(paged, "id")?
+        assert paged_ids.len() == 1
+        assert paged_ids[0] == 2
+    }
+}
+
+test "find_by matches on several columns" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL)")?
+        let _ = User.insert(User { id: 1, email: "ada@example.com" })?
+        let _ = User.insert(User { id: 2, email: "grace@example.com" })?
+        let found = find_by<User>("users", [Assign { column: "email", value: sql.text("ada@example.com") }, Assign { column: "id", value: sql.int(1) }])?
+        if found is .Some(user) { assert user.id == 1 } else { assert false }
+        let missing = find_by<User>("users", [Assign { column: "email", value: sql.text("ada@example.com") }, Assign { column: "id", value: sql.int(2) }])?
+        assert missing.is_none()
+    }
+}
+
+test "calculations aggregate filtered columns" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE scores(id INTEGER PRIMARY KEY, team INTEGER NOT NULL, points INTEGER NOT NULL)")?
+        let _ = sql"INSERT INTO scores(id, team, points) VALUES(1, 1, 10)".exec()?
+        let _ = sql"INSERT INTO scores(id, team, points) VALUES(2, 1, 20)".exec()?
+        let _ = sql"INSERT INTO scores(id, team, points) VALUES(3, 2, 30)".exec()?
+        let team_one = Relation.new("scores")
+        team_one.where_int("team", 1)
+        let total = Relation.sum<i64>(team_one, "points")?
+        if total is .Some(value) { assert value == 30 } else { assert false }
+        let mean = Relation.average<f64>(team_one, "points")?
+        if mean is .Some(value) { assert value == 15.0 } else { assert false }
+        let low = Relation.minimum<i64>(team_one, "points")?
+        if low is .Some(value) { assert value == 10 } else { assert false }
+        let high = Relation.maximum<i64>(Relation.new("scores"), "points")?
+        if high is .Some(value) { assert value == 30 } else { assert false }
+        let empty_rel = Relation.new("scores")
+        empty_rel.where_int("team", 99)
+        let empty = Relation.sum<i64>(empty_rel, "points")?
+        assert empty.is_none()
+    }
+}
+
+test "group by counts rows through raw SQL and a row struct" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL)")?
+        let _ = Post.insert(Post { id: 1, user_id: 1, title: "First" })?
+        let _ = Post.insert(Post { id: 2, user_id: 1, title: "Second" })?
+        let _ = Post.insert(Post { id: 3, user_id: 2, title: "Third" })?
+        let counts = sql"SELECT user_id, COUNT(*) AS total FROM posts GROUP BY user_id ORDER BY user_id".query_as<PostCount>()?
+        assert counts.len() == 2
+        assert counts[0].user_id == 1
+        assert counts[0].total == 2
+        assert counts[1].user_id == 2
+        assert counts[1].total == 1
+    }
+}
+
+test "take returns a row or none on empty tables" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL)")?
+        assert take<User>("users")?.is_none()
+        let _ = User.insert(User { id: 1, email: "ada@example.com" })?
+        let row = take<User>("users")?
+        if row is .Some(user) { assert user.email == "ada@example.com" } else { assert false }
+    }
+}
+
+test "empty list filters follow their documented semantics" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL)")?
+        let _ = User.insert(User { id: 1, email: "ada@example.com" })?
+        let _ = User.insert(User { id: 2, email: "grace@example.com" })?
+        let _ = User.insert(User { id: 3, email: "alan@example.com" })?
+        let no_ids: Vec<i64> = []
+        let in_empty = Relation.new("users")
+        in_empty.where_in("id", no_ids)
+        assert in_empty.count()? == 0
+        let not_in_empty = Relation.new("users")
+        not_in_empty.where_not_in("id", no_ids)
+        assert not_in_empty.count()? == 3
+        let no_conditions: Vec<sql.Query> = []
+        let or_empty = Relation.new("users")
+        or_empty.where_any(no_conditions)
+        assert or_empty.count()? == 3
+        let any_match = find_by<User>("users", [])?
+        assert any_match.is_some()
+    }
+}
+
+test "negative offsets are rejected" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL)")?
+        let page = Relation.new("posts")
+        page.offset(-1i64)
+        page.limit(1)
+        assert (try page.all<Post>()) is .Err(_)
+        let bare = Relation.new("posts")
+        bare.offset(-1i64)
+        assert (try Relation.query(bare)) is .Err(_)
+    }
+}
+
+test "reversed ranges and empty-set calculations return nothing" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE scores(id INTEGER PRIMARY KEY, team INTEGER NOT NULL, points INTEGER NOT NULL)")?
+        let _ = sql"INSERT INTO scores(id, team, points) VALUES(1, 1, 10)".exec()?
+        let _ = sql"INSERT INTO scores(id, team, points) VALUES(2, 1, 20)".exec()?
+        let reversed = Relation.new("scores")
+        reversed.where_between("points", 50i64, 10i64)
+        assert reversed.pluck<i64>("id")?.is_empty()
+        let empty_rel = Relation.new("scores")
+        empty_rel.where_int("team", 99)
+        assert (Relation.minimum<i64>(empty_rel, "points")?).is_none()
+        assert (Relation.maximum<i64>(empty_rel, "points")?).is_none()
+        assert (Relation.average<f64>(empty_rel, "points")?).is_none()
+    }
+}
+
+test "bulk writes reject ordering and offsets too" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL)")?
+        let _ = Post.insert(Post { id: 1, user_id: 1, title: "First" })?
+        let _ = Post.insert(Post { id: 2, user_id: 1, title: "Second" })?
+        let ordered = Relation.new("posts")
+        ordered.where_int("user_id", 1)
+        ordered.order_asc("id")
+        assert (try ordered.update_all_text("title", "x")) is .Err(_)
+        let paged = Relation.new("posts")
+        paged.where_int("user_id", 1)
+        paged.limit(1)
+        paged.offset(1)
+        assert (try paged.update_all_text("title", "x")) is .Err(_)
+        let unfiltered = Relation.new("posts")
+        assert (try nullify(unfiltered, "user_id")) is .Err(_)
+        let ordered_null = Relation.new("posts")
+        ordered_null.where_int("user_id", 1)
+        ordered_null.order_asc("id")
+        assert (try nullify(ordered_null, "user_id")) is .Err(_)
+        assert count("posts")? == 2
+    }
+}
+
+test "delete_query composes inside a transaction and rolls back" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL)")?
+        let _ = Post.insert(Post { id: 1, user_id: 1, title: "First" })?
+        let _ = Post.insert(Post { id: 2, user_id: 1, title: "Second" })?
+        let _ = Post.insert(Post { id: 3, user_id: 2, title: "Third" })?
+        let scope = has_many("posts", "user_id", 1)
+        let doomed = scope.delete_query()?
+        assert (try sql.tx_write(|mut tx: sql.Tx| -> i64 {
+            let count = tx.exec(doomed)?
+            let _ = tx.exec(sql"INSERT INTO posts(id, user_id, title) VALUES(3, 9, 'dupe')")?
+            count
+        })) is .Err(_)
+        assert count("posts")? == 3
+        let survivor = scope.delete_query()?
+        let deleted = sql.tx_write(|mut tx: sql.Tx| -> i64 { tx.exec(survivor)? })?
+        assert deleted == 2
+        assert count("posts")? == 1
+    }
+}
+
+test "multi-column ordering applies in sequence" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL)")?
+        let _ = Post.insert(Post { id: 1, user_id: 1, title: "b" })?
+        let _ = Post.insert(Post { id: 2, user_id: 1, title: "a" })?
+        let _ = Post.insert(Post { id: 3, user_id: 2, title: "z" })?
+        let ordered = Relation.new("posts")
+        ordered.order_asc("user_id")
+        ordered.order_desc("title")
+        let titles = Relation.pluck<str>(ordered, "title")?
+        assert titles.len() == 3
+        assert titles[0] == "b"
+        assert titles[1] == "a"
+        assert titles[2] == "z"
+    }
+}
+
+test "has_one misses and related_one with several rows" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL)")?
+        let _ = Post.insert(Post { id: 1, user_id: 1, title: "First" })?
+        let _ = Post.insert(Post { id: 2, user_id: 1, title: "Second" })?
+        assert has_one<Post>("posts", "user_id", 99)?.is_none()
+        assert (try related_one<Post>("posts", "user_id", 1)) is .Err(_)
+    }
+}
+
+test "insert_all with no rows affects nothing" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL)")?
+        let batch: Vec<Post> = []
+        let cols: Vec<str> = ["id", "user_id", "title"]
+        let n = insert_all("posts", cols, batch, |p, mut out| {
+            out.push(sql.int(p.id))
+            out.push(sql.int(p.user_id))
+            out.push(sql.text(p.title))
+        })?
+        assert n == 0
+        assert count("posts")? == 0
+    }
+}
+
+test "migrate rejects a tampered ledger checksum" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        let migration = sql.Migration { version: 1, name: "create_things", up: "CREATE TABLE things(id INTEGER PRIMARY KEY, label TEXT NOT NULL)" }
+        assert migrate([migration.clone()])? == 1
+        let _ = sql"UPDATE schema_migrations SET checksum = 'tampered' WHERE version = 1".exec()?
+        assert (try migrate([migration])) is .Err(_)
+    }
+}
+
+test "multi-statement transactions roll back together on failure" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL)")?
+        let _ = Post.insert(Post { id: 1, user_id: 1, title: "First" })?
+        let _ = Post.insert(Post { id: 2, user_id: 1, title: "Second" })?
+        let _ = Post.insert(Post { id: 3, user_id: 2, title: "Third" })?
+        let doomed = has_many("posts", "user_id", 1).delete_query()?
+        let third = sql"DELETE FROM posts WHERE id = 3"
+        let bad = sql"INSERT INTO posts(id, user_id, title) VALUES(9, NULL, 'dupe')"
+        assert (try sql.tx_write(|mut tx: sql.Tx| -> i64 {
+            let first = tx.exec(doomed)?
+            let second = tx.exec(third)?
+            let _ = tx.exec(bad)?
+            first + second
+        })) is .Err(_)
+        assert count("posts")? == 3
+        assert find_by_text<Post>("posts", "title", "First")?.is_some()
+        assert find_by_text<Post>("posts", "title", "Second")?.is_some()
+        assert find_by_key<Post>("posts", "id", 3)?.is_some()
+    }
+}
+
+test "failed update inside a transaction keeps the original rows" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL)")?
+        let _ = Post.insert(Post { id: 1, user_id: 1, title: "First" })?
+        let owner = 1i64
+        let update = sql"UPDATE posts SET title = 'changed' WHERE user_id = $owner"
+        let dupe = sql"INSERT INTO posts(id, user_id, title) VALUES(1, 9, 'dupe')"
+        assert (try sql.tx_write(|mut tx: sql.Tx| -> i64 {
+            let updated = tx.exec(update)?
+            let _ = tx.exec(dupe)?
+            updated
+        })) is .Err(_)
+        assert find_by_text<Post>("posts", "title", "First")?.is_some()
+        assert find_by_text<Post>("posts", "title", "changed")?.is_none()
+    }
+}
+
+test "nested tx_write fails cleanly and leaves the outer state untouched" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script("CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL)")?
+        let outer = sql"INSERT INTO posts(id, user_id, title) VALUES(1, 1, 'First')"
+        let inner = sql"INSERT INTO posts(id, user_id, title) VALUES(2, 1, 'Second')"
+        let outer_tail = sql"INSERT INTO posts(id, user_id, title) VALUES(3, 2, 'Third')"
+        assert (try sql.tx_write(|mut tx: sql.Tx| -> i64 {
+            let first = tx.exec(outer)?
+            let _ = sql.tx_write(|mut tx2: sql.Tx| -> i64 { tx2.exec(inner)? })?
+            let second = tx.exec(outer_tail)?
+            first + second
+        })) is .Err(_)
+        assert count("posts")? == 0
+    }
+}

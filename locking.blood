@@ -1,0 +1,36 @@
+namespace bloodrecord
+
+/// A model opts into optimistic locking by carrying a `lock_version` field. The model's
+/// `update_query` must set `lock_version = <current> + 1` and scope its WHERE with
+/// `lock_version = <current>`; `insert_query` writes the initial version (typically 0).
+pub trait LockableModel {
+    fn lock_version(model: Self) -> i64
+    fn with_bumped_lock(model: Self) -> Self
+}
+
+/// Result of a locked save. `Stale` means the row was updated or deleted by another writer
+/// after this record was loaded, so the update was not applied.
+pub enum LockedSaveResult { Saved, Invalid(Errors), Stale }
+
+/// Validate, then write with an optimistic-lock check. New records insert as usual (no lock
+/// check). Persisted records update only while the row's `lock_version` still matches the
+/// in-memory value; when zero rows match the result is `Stale` and nothing is written. On a
+/// successful update the in-memory `lock_version` is bumped to stay in sync with the row.
+pub fn Record.save_locked<T: Model + LockableModel>(mut record: Record<T>) -> LockedSaveResult needs { sql.Db } fails { sql.Error } {
+    let errors = Model.validate<T>(record.value)
+    if !errors.is_empty() { return .Invalid(errors) }
+    match record.state() {
+        .New => {
+            let affected = Model.insert_query<T>(record.value).exec()?
+            if affected == 1 { record.state = .Persisted }
+            .Saved
+        },
+        .Persisted => {
+            let affected = Model.update_query<T>(record.value).exec()?
+            if affected == 0 { return .Stale }
+            record.value = LockableModel.with_bumped_lock<T>(record.value)
+            .Saved
+        },
+        .Destroyed => fail sql.Error.Usage,
+    }
+}

@@ -1,0 +1,350 @@
+namespace bloodrecord
+
+/// Render a model's derived table DDL for an explicit SQL dialect.
+pub fn create_table_sql<T: sql.Table>(dialect: sql.Dialect) -> str {
+    T.create_table_sql(dialect)
+}
+
+/// Create a table using the active database dialect; this does not record a migration.
+pub fn create_table<T: sql.Table>() needs { sql.Db } fails { sql.Error } {
+    let schema = T.create_table_sql(sql.Db.dialect())
+    sql.exec_script(schema)?
+}
+
+/// A procedural table schema — the BloodRecord analog of a Rails `create_table` block. Add
+/// columns with the typed helpers, then render dialect-specific DDL with `to_sql` or run it with
+/// `create_built_table`. There is no schema reflection; every column is declared explicitly.
+pub struct TableBuilder {
+    priv table: str,
+    priv columns: Vec<sql.ColumnDef>,
+    priv primary_keys: Vec<str>,
+}
+
+pub fn TableBuilder.new(table: str) -> TableBuilder {
+    TableBuilder { table: table.clone(), columns: [], primary_keys: [] }
+}
+
+/// Add the conventional integer primary key (`id INTEGER PRIMARY KEY`).
+pub fn TableBuilder.id(mut b: TableBuilder) {
+    b.columns.push(sql.ColumnDef { name: "id", sql_type: "INTEGER", nullable: false, primary_key: true, unique: false, default_expr: .None })
+}
+
+/// Add a nullable TEXT column.
+pub fn TableBuilder.string(mut b: TableBuilder, name: str) {
+    b.columns.push(sql.ColumnDef { name: name.clone(), sql_type: "TEXT", nullable: true, primary_key: false, unique: false, default_expr: .None })
+}
+
+/// Add a nullable TEXT column; an alias of `string`.
+pub fn TableBuilder.text(mut b: TableBuilder, name: str) {
+    TableBuilder.string(mut b, name)
+}
+
+/// Add a nullable INTEGER column.
+pub fn TableBuilder.integer(mut b: TableBuilder, name: str) {
+    b.columns.push(sql.ColumnDef { name: name.clone(), sql_type: "INTEGER", nullable: true, primary_key: false, unique: false, default_expr: .None })
+}
+
+/// Add a nullable BIGINT column.
+pub fn TableBuilder.bigint(mut b: TableBuilder, name: str) {
+    b.columns.push(sql.ColumnDef { name: name.clone(), sql_type: "BIGINT", nullable: true, primary_key: false, unique: false, default_expr: .None })
+}
+
+/// Add a nullable REAL column.
+pub fn TableBuilder.real(mut b: TableBuilder, name: str) {
+    b.columns.push(sql.ColumnDef { name: name.clone(), sql_type: "REAL", nullable: true, primary_key: false, unique: false, default_expr: .None })
+}
+
+/// Add a nullable BOOLEAN column.
+pub fn TableBuilder.boolean(mut b: TableBuilder, name: str) {
+    b.columns.push(sql.ColumnDef { name: name.clone(), sql_type: "BOOLEAN", nullable: true, primary_key: false, unique: false, default_expr: .None })
+}
+
+/// Add a column with explicit nullability, uniqueness, and default. `sql_type` is a canonical
+/// type name (INTEGER, BIGINT, REAL, BOOLEAN, TEXT, BLOB, ...) and `default_expr` is a trusted
+/// SQL fragment emitted verbatim — never a bound value — so pass only literals you control.
+pub fn TableBuilder.column(mut b: TableBuilder, name: str, sql_type: str, nullable: bool, unique: bool, move default_expr: Option<str>) {
+    b.columns.push(sql.ColumnDef { name: name.clone(), sql_type: sql_type.clone(), nullable: nullable, primary_key: false, unique: unique, default_expr: default_expr })
+}
+
+/// Add `created_at` and `updated_at` TEXT columns holding RFC3339 strings, matching
+/// `TimestampedModel`.
+pub fn TableBuilder.timestamps(mut b: TableBuilder) {
+    TableBuilder.string(mut b, "created_at")
+    TableBuilder.string(mut b, "updated_at")
+}
+
+/// Declare a composite primary key over the given columns (a table-level `PRIMARY KEY (a, b)`).
+/// Do not combine with `id`, which declares a column-level primary key.
+pub fn TableBuilder.primary_key(mut b: TableBuilder, cols: [str]) {
+    for col in cols {
+        b.primary_keys.push(col.clone())
+    }
+}
+
+/// Add a belongs-to reference column: `<name>_id INTEGER REFERENCES <ref_table>(id)`.
+/// `ref_table` is a trusted identifier fragment emitted verbatim (like `default_expr`), so pass
+/// only ASCII names you control. In SQLite a foreign key must be declared at table creation;
+/// `add_reference` on an existing table adds only the column and an index.
+pub fn TableBuilder.references(mut b: TableBuilder, name: str, ref_table: str) {
+    let column: str = name.clone()
+    column.push("_id")
+    let sql_type: str = "INTEGER REFERENCES "
+    sql_type.push(ref_table)
+    sql_type.push("(id)")
+    b.columns.push(sql.ColumnDef { name: column, sql_type: sql_type, nullable: true, primary_key: false, unique: false, default_expr: .None })
+}
+
+/// Add polymorphic reference columns: `<name>_type TEXT` and `<name>_id INTEGER`, the storage
+/// shape of a Rails polymorphic `references ..., polymorphic: true`.
+pub fn TableBuilder.polymorphic_references(mut b: TableBuilder, name: str) {
+    let type_column: str = name.clone()
+    type_column.push("_type")
+    TableBuilder.string(mut b, type_column)
+    let id_column: str = name.clone()
+    id_column.push("_id")
+    TableBuilder.integer(mut b, id_column)
+}
+
+/// Render the CREATE TABLE statement for `dialect`, with dialect-correct identifier quoting and
+/// fail-closed validation of every identifier.
+pub fn TableBuilder.to_sql(b: TableBuilder, dialect: sql.Dialect) -> str fails { sql.Error } {
+    let col_queries: Vec<sql.Query> = []
+    for col in b.columns {
+        let cb = sql.begin(0u64, 0u64)
+        sql.QueryBuilder.push_ident(mut cb, col.name)
+        sql.QueryBuilder.lit(mut cb, " ")
+        sql.QueryBuilder.lit(mut cb, col.sql_type)
+        if !col.nullable { sql.QueryBuilder.lit(mut cb, " NOT NULL") }
+        if col.unique { sql.QueryBuilder.lit(mut cb, " UNIQUE") }
+        if col.primary_key { sql.QueryBuilder.lit(mut cb, " PRIMARY KEY") }
+        if col.default_expr is .Some(expr) {
+            sql.QueryBuilder.lit(mut cb, " DEFAULT ")
+            sql.QueryBuilder.lit(mut cb, expr)
+        }
+        col_queries.push(sql.QueryBuilder.finish(cb))
+    }
+    let columns = sql.join_queries(col_queries, ", ")
+    let qb = sql.begin(0u64, 0u64)
+    sql.QueryBuilder.lit(mut qb, "CREATE TABLE ")
+    sql.QueryBuilder.push_ident(mut qb, b.table)
+    sql.QueryBuilder.lit(mut qb, " (")
+    sql.QueryBuilder.push_query(mut qb, columns)
+    if !b.primary_keys.is_empty() {
+        let pk_queries: Vec<sql.Query> = []
+        for col in b.primary_keys {
+            let cb = sql.begin(0u64, 0u64)
+            sql.QueryBuilder.push_ident(mut cb, col)
+            pk_queries.push(sql.QueryBuilder.finish(cb))
+        }
+        sql.QueryBuilder.lit(mut qb, ", PRIMARY KEY (")
+        sql.QueryBuilder.push_query(mut qb, sql.join_queries(pk_queries, ", "))
+        sql.QueryBuilder.lit(mut qb, ")")
+    }
+    sql.QueryBuilder.lit(mut qb, ")")
+    let q = sql.QueryBuilder.finish(qb)
+    let (text, _) = q.build(dialect)?
+    text
+}
+
+/// Create a table from a `TableBuilder` using the active database dialect. This does not record
+/// a migration; call it from a migration's `up` or manage the ledger yourself.
+pub fn create_built_table(builder: TableBuilder) needs { sql.Db } fails { sql.Error } {
+    let ddl = builder.to_sql(sql.Db.dialect())?
+    sql.exec_script(ddl)?
+}
+
+/// Render a CREATE [UNIQUE] INDEX statement for `dialect`, with dialect-correct quoting.
+pub fn index_sql(table: str, name: str, columns: [str], unique: bool, dialect: sql.Dialect) -> str fails { sql.Error } {
+    let col_queries: Vec<sql.Query> = []
+    for col in columns {
+        let cb = sql.begin(0u64, 0u64)
+        sql.QueryBuilder.push_ident(mut cb, col)
+        col_queries.push(sql.QueryBuilder.finish(cb))
+    }
+    let cols = sql.join_queries(col_queries, ", ")
+    let qb = sql.begin(0u64, 0u64)
+    if unique { sql.QueryBuilder.lit(mut qb, "CREATE UNIQUE INDEX ") } else { sql.QueryBuilder.lit(mut qb, "CREATE INDEX ") }
+    sql.QueryBuilder.push_ident(mut qb, name)
+    sql.QueryBuilder.lit(mut qb, " ON ")
+    sql.QueryBuilder.push_ident(mut qb, table)
+    sql.QueryBuilder.lit(mut qb, " (")
+    sql.QueryBuilder.push_query(mut qb, cols)
+    sql.QueryBuilder.lit(mut qb, ")")
+    let q = sql.QueryBuilder.finish(qb)
+    let (text, _) = q.build(dialect)?
+    text
+}
+
+/// Create an index using the active database dialect. This does not record a migration.
+pub fn create_index(table: str, name: str, columns: [str], unique: bool) needs { sql.Db } fails { sql.Error } {
+    let ddl = index_sql(table, name, columns, unique, sql.Db.dialect())?
+    sql.exec_script(ddl)?
+}
+
+/// Render an `ALTER TABLE ... ADD COLUMN` statement for `dialect`. `sql_type` is a canonical type
+/// name and `default_expr` a trusted SQL fragment emitted verbatim, like `TableBuilder.column`.
+/// SQLite rejects `NOT NULL` without a non-NULL default on a non-empty table.
+pub fn add_column_sql(table: str, column: str, sql_type: str, nullable: bool, move default_expr: Option<str>, dialect: sql.Dialect) -> str fails { sql.Error } {
+    let qb = sql.begin(0u64, 0u64)
+    sql.QueryBuilder.lit(mut qb, "ALTER TABLE ")
+    sql.QueryBuilder.push_ident(mut qb, table)
+    sql.QueryBuilder.lit(mut qb, " ADD COLUMN ")
+    sql.QueryBuilder.push_ident(mut qb, column)
+    sql.QueryBuilder.lit(mut qb, " ")
+    sql.QueryBuilder.lit(mut qb, sql_type)
+    if !nullable { sql.QueryBuilder.lit(mut qb, " NOT NULL") }
+    if default_expr is .Some(expr) {
+        sql.QueryBuilder.lit(mut qb, " DEFAULT ")
+        sql.QueryBuilder.lit(mut qb, expr)
+    }
+    let q = sql.QueryBuilder.finish(qb)
+    let (text, _) = q.build(dialect)?
+    text
+}
+
+/// Add a column to an existing table using the active dialect. Does not record a migration.
+pub fn add_column(table: str, column: str, sql_type: str, nullable: bool, move default_expr: Option<str>) needs { sql.Db } fails { sql.Error } {
+    let ddl = add_column_sql(table, column, sql_type, nullable, default_expr, sql.Db.dialect())?
+    sql.exec_script(ddl)?
+}
+
+/// Render an `ALTER TABLE ... DROP COLUMN` statement for `dialect`.
+pub fn remove_column_sql(table: str, column: str, dialect: sql.Dialect) -> str fails { sql.Error } {
+    let qb = sql.begin(0u64, 0u64)
+    sql.QueryBuilder.lit(mut qb, "ALTER TABLE ")
+    sql.QueryBuilder.push_ident(mut qb, table)
+    sql.QueryBuilder.lit(mut qb, " DROP COLUMN ")
+    sql.QueryBuilder.push_ident(mut qb, column)
+    let q = sql.QueryBuilder.finish(qb)
+    let (text, _) = q.build(dialect)?
+    text
+}
+
+/// Drop a column from an existing table using the active dialect. Does not record a migration.
+pub fn remove_column(table: str, column: str) needs { sql.Db } fails { sql.Error } {
+    let ddl = remove_column_sql(table, column, sql.Db.dialect())?
+    sql.exec_script(ddl)?
+}
+
+/// Render an `ALTER TABLE ... RENAME TO` statement for `dialect`.
+pub fn rename_table_sql(from: str, to: str, dialect: sql.Dialect) -> str fails { sql.Error } {
+    let qb = sql.begin(0u64, 0u64)
+    sql.QueryBuilder.lit(mut qb, "ALTER TABLE ")
+    sql.QueryBuilder.push_ident(mut qb, from)
+    sql.QueryBuilder.lit(mut qb, " RENAME TO ")
+    sql.QueryBuilder.push_ident(mut qb, to)
+    let q = sql.QueryBuilder.finish(qb)
+    let (text, _) = q.build(dialect)?
+    text
+}
+
+/// Rename a table using the active dialect, preserving its data. Does not record a migration.
+pub fn rename_table(from: str, to: str) needs { sql.Db } fails { sql.Error } {
+    let ddl = rename_table_sql(from, to, sql.Db.dialect())?
+    sql.exec_script(ddl)?
+}
+
+/// Render an `ALTER TABLE ... RENAME COLUMN` statement for `dialect`.
+pub fn rename_column_sql(table: str, from: str, to: str, dialect: sql.Dialect) -> str fails { sql.Error } {
+    let qb = sql.begin(0u64, 0u64)
+    sql.QueryBuilder.lit(mut qb, "ALTER TABLE ")
+    sql.QueryBuilder.push_ident(mut qb, table)
+    sql.QueryBuilder.lit(mut qb, " RENAME COLUMN ")
+    sql.QueryBuilder.push_ident(mut qb, from)
+    sql.QueryBuilder.lit(mut qb, " TO ")
+    sql.QueryBuilder.push_ident(mut qb, to)
+    let q = sql.QueryBuilder.finish(qb)
+    let (text, _) = q.build(dialect)?
+    text
+}
+
+/// Rename a column using the active dialect, preserving its data. Does not record a migration.
+pub fn rename_column(table: str, from: str, to: str) needs { sql.Db } fails { sql.Error } {
+    let ddl = rename_column_sql(table, from, to, sql.Db.dialect())?
+    sql.exec_script(ddl)?
+}
+
+/// Render an `ALTER TABLE ... ALTER COLUMN ... SET/DROP NOT NULL` statement for `dialect`. This
+/// form is supported by bsqlite; standard SQLite requires a table rebuild for the same change.
+pub fn set_column_null_sql(table: str, column: str, not_null: bool, dialect: sql.Dialect) -> str fails { sql.Error } {
+    let qb = sql.begin(0u64, 0u64)
+    sql.QueryBuilder.lit(mut qb, "ALTER TABLE ")
+    sql.QueryBuilder.push_ident(mut qb, table)
+    sql.QueryBuilder.lit(mut qb, " ALTER COLUMN ")
+    sql.QueryBuilder.push_ident(mut qb, column)
+    if not_null { sql.QueryBuilder.lit(mut qb, " SET NOT NULL") } else { sql.QueryBuilder.lit(mut qb, " DROP NOT NULL") }
+    let q = sql.QueryBuilder.finish(qb)
+    let (text, _) = q.build(dialect)?
+    text
+}
+
+/// Toggle a column's NOT NULL constraint using the active dialect — the analog of Rails'
+/// `change_column_null`. Setting NOT NULL fails at the database when existing rows hold NULLs.
+/// bsqlite supports the form natively; other engines need a table rebuild.
+pub fn set_column_null(table: str, column: str, not_null: bool) needs { sql.Db } fails { sql.Error } {
+    let ddl = set_column_null_sql(table, column, not_null, sql.Db.dialect())?
+    sql.exec_script(ddl)?
+}
+
+/// Render a `DROP INDEX` statement for `dialect`. SQLite index names are schema-global.
+pub fn remove_index_sql(name: str, dialect: sql.Dialect) -> str fails { sql.Error } {
+    let qb = sql.begin(0u64, 0u64)
+    sql.QueryBuilder.lit(mut qb, "DROP INDEX ")
+    sql.QueryBuilder.push_ident(mut qb, name)
+    let q = sql.QueryBuilder.finish(qb)
+    let (text, _) = q.build(dialect)?
+    text
+}
+
+/// Drop an index by name using the active dialect — the analog of Rails' `remove_index`.
+/// Does not record a migration.
+pub fn remove_index(name: str) needs { sql.Db } fails { sql.Error } {
+    let ddl = remove_index_sql(name, sql.Db.dialect())?
+    sql.exec_script(ddl)?
+}
+
+/// Add a `<ref_table>_id INTEGER` column to `table` plus an index on it — the analog of Rails'
+/// `add_reference` (which creates an index by default). A foreign key cannot be added to an
+/// existing table in SQLite; declare `REFERENCES` at creation with `TableBuilder.references`.
+/// Does not record a migration.
+pub fn add_reference(table: str, ref_table: str) needs { sql.Db } fails { sql.Error } {
+    let column: str = ref_table.clone()
+    column.push("_id")
+    add_column(table, column, "INTEGER", true, .None)?
+    let index_name: str = "idx_"
+    index_name.push(table)
+    index_name.push("_on_")
+    index_name.push(column)
+    let cols: Vec<str> = [column]
+    create_index(table, index_name, cols, false)?
+}
+
+/// Render a HABTM join table for `dialect`: two NOT NULL integer columns named `<table>_id`, no
+/// primary key, named for the two tables in lexical order unless `table_name` is given — the
+/// analog of Rails' `create_join_table` (whose columns are NOT NULL by default).
+pub fn create_join_table_sql(first: str, second: str, table_name: Option<str>, dialect: sql.Dialect) -> str fails { sql.Error } {
+    let name: str = match table_name {
+        .Some(given) => given.clone(),
+        .None => {
+            let a: str = if first < second { first.clone() } else { second.clone() }
+            let b: str = if first < second { second.clone() } else { first.clone() }
+            a.push("_")
+            a.push(b)
+            a
+        },
+    }
+    let first_column: str = first.clone()
+    first_column.push("_id")
+    let second_column: str = second.clone()
+    second_column.push("_id")
+    let b = TableBuilder.new(name)
+    b.column(first_column, "INTEGER", false, false, .None)
+    b.column(second_column, "INTEGER", false, false, .None)
+    b.to_sql(dialect)?
+}
+
+/// Create a HABTM join table using the active dialect. Does not record a migration.
+pub fn create_join_table(first: str, second: str, table_name: Option<str>) needs { sql.Db } fails { sql.Error } {
+    let ddl = create_join_table_sql(first, second, table_name, sql.Db.dialect())?
+    sql.exec_script(ddl)?
+}

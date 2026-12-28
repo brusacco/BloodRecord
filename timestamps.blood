@@ -1,0 +1,22 @@
+namespace bloodrecord
+
+/// A model opts into timestamp updates by returning a copy with updated fields.
+pub trait TimestampedModel {
+    fn with_timestamps(model: Self, now: str, is_new: bool) -> Self
+}
+
+/// Save with UTC RFC3339 timestamps supplied by the configured Clock service.
+/// The model is replaced only after a successful write of exactly one row.
+pub fn Record.save_timestamped<T: Model + TimestampedModel>(mut record: Record<T>) -> SaveResult needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if record.state() == .Destroyed { fail sql.Error.Usage }
+    let now = std.time.format_rfc3339(std.sys.Clock.wall())
+    let candidate = TimestampedModel.with_timestamps<T>(record.value, now, record.state() == .New)
+    let result = save(candidate, record.state())?
+    if result is .Saved(count) {
+        if count == 1 {
+            record.value = move candidate
+            record.state = .Persisted
+        }
+    }
+    result
+}

@@ -1,0 +1,276 @@
+namespace bloodrecord
+
+/// An individual model validation error.
+@derive(Eq, Show)
+pub struct ValidationError {
+    pub field: str,
+    pub message: str,
+}
+
+/// Accumulates errors so callers can show all failures at once.
+pub struct Errors {
+    priv items: Vec<ValidationError>,
+}
+
+pub fn Errors.new() -> Errors { Errors { items: [] } }
+
+pub fn Errors.add(mut errors: Errors, field: str, message: str) {
+    errors.items.push(ValidationError { field: field.clone(), message: message.clone() })
+}
+
+pub fn Errors.presence(mut errors: Errors, field: str, value: str) {
+    if value.trim().is_empty() { errors.add(field, "must be present") }
+}
+
+pub fn Errors.min_bytes(mut errors: Errors, field: str, value: str, minimum: u64) {
+    if value.len() < minimum { errors.add(field, "is too short") }
+}
+
+pub fn Errors.is_empty(errors: Errors) -> bool { errors.items.is_empty() }
+pub fn Errors.count(errors: Errors) -> u64 { errors.items.len() }
+pub fn Errors.all(errors: Errors) -> Vec<ValidationError> { errors.items.clone() }
+
+/// Load records by an integer foreign key. Identifiers are checked by sql.ident;
+/// the foreign key value is always bound as a parameter.
+pub fn related<T: sql.Row>(table: str, foreign_key: str, id: i64) -> Vec<T> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM ${sql.ident(table)} WHERE ${sql.ident(foreign_key)} = $id".query_as<T>()?
+}
+
+/// Validate that a value does not exceed a UTF-8 byte length.
+pub fn Errors.max_bytes(mut errors: Errors, field: str, value: str, maximum: u64) {
+    if value.len() > maximum { errors.add(field, "is too long") }
+}
+
+/// Require an integer to be within an inclusive range.
+pub fn Errors.in_range(mut errors: Errors, field: str, value: i64, minimum: i64, maximum: i64) {
+    if value < minimum || value > maximum { errors.add(field, "is out of range") }
+}
+
+/// Add an error when a value fails a caller-supplied format check. Blood has no built-in regex,
+/// so pass a predicate closure (for example one backed by a regex matcher) or use concrete
+/// checks such as prefix, suffix, or charset. The message is added verbatim on rejection.
+pub fn Errors.format(mut errors: Errors, field: str, value: str, check: |str| -> bool from { check }, message: str) {
+    if !check(value) { errors.add(field, message) }
+}
+
+/// Format each accumulated error as "field message" for display, in insertion order.
+pub fn Errors.full_messages(errors: Errors) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in errors.items {
+        let line: str = item.field.clone()
+        line.push(" ")
+        line.push(item.message)
+        out.push(line)
+    }
+    out
+}
+
+/// Add an error when a value is not blank (Rails' `absence`): the inverse of `presence`.
+pub fn Errors.absence(mut errors: Errors, field: str, value: str) {
+    if !value.trim().is_empty() { errors.add(field, "must be blank") }
+}
+
+/// Add an error when a checkbox-like value was not accepted (Rails' `acceptance`).
+pub fn Errors.acceptance(mut errors: Errors, field: str, accepted: bool) {
+    if !accepted { errors.add(field, "must be accepted") }
+}
+
+/// Add an error when two values that should agree differ (Rails' `confirmation`).
+pub fn Errors.confirmation(mut errors: Errors, field: str, value: str, confirmation: str) {
+    if value != confirmation { errors.add(field, "doesn't match confirmation") }
+}
+
+/// Add an error when a value is not a member of `allowed` (Rails' `inclusion`). Works for any
+/// type implementing `std.Eq`, including `str` and integers.
+pub fn Errors.inclusion<T: std.Eq>(mut errors: Errors, field: str, value: T, allowed: [T]) {
+    let included: bool = false
+    for candidate in allowed {
+        if candidate == value { included = true }
+    }
+    if !included { errors.add(field, "is not included in the list") }
+}
+
+/// Add an error when a value is a member of `forbidden` (Rails' `exclusion`).
+pub fn Errors.exclusion<T: std.Eq>(mut errors: Errors, field: str, value: T, forbidden: [T]) {
+    let excluded: bool = false
+    for candidate in forbidden {
+        if candidate == value { excluded = true }
+    }
+    if excluded { errors.add(field, "is reserved") }
+}
+
+/// Add an error when a string's byte length differs from `length` (Rails' `length: { is: }`).
+/// Length methods count UTF-8 bytes, not characters.
+pub fn Errors.length_is(mut errors: Errors, field: str, value: str, length: u64) {
+    if value.len() != length {
+        let message: str = "is the wrong length (should be "
+        std.text.push_u64(mut message, length)
+        message.push(" bytes)")
+        errors.add(field, message)
+    }
+}
+
+/// Require an integer to be strictly greater than `minimum` (numericality `greater_than`).
+pub fn Errors.greater_than(mut errors: Errors, field: str, value: i64, minimum: i64) {
+    if value <= minimum {
+        let message: str = "must be greater than "
+        std.text.push_i64(mut message, minimum)
+        errors.add(field, message)
+    }
+}
+
+/// Require an integer to be greater than or equal to `minimum` (numericality `greater_than_or_equal_to`).
+pub fn Errors.greater_than_or_equal_to(mut errors: Errors, field: str, value: i64, minimum: i64) {
+    if value < minimum {
+        let message: str = "must be greater than or equal to "
+        std.text.push_i64(mut message, minimum)
+        errors.add(field, message)
+    }
+}
+
+/// Require an integer to be strictly less than `maximum` (numericality `less_than`).
+pub fn Errors.less_than(mut errors: Errors, field: str, value: i64, maximum: i64) {
+    if value >= maximum {
+        let message: str = "must be less than "
+        std.text.push_i64(mut message, maximum)
+        errors.add(field, message)
+    }
+}
+
+/// Require an integer to be less than or equal to `maximum` (numericality `less_than_or_equal_to`).
+pub fn Errors.less_than_or_equal_to(mut errors: Errors, field: str, value: i64, maximum: i64) {
+    if value > maximum {
+        let message: str = "must be less than or equal to "
+        std.text.push_i64(mut message, maximum)
+        errors.add(field, message)
+    }
+}
+
+/// Require an integer to equal `expected` (numericality `equal_to`).
+pub fn Errors.equal_to(mut errors: Errors, field: str, value: i64, expected: i64) {
+    if value != expected {
+        let message: str = "must be equal to "
+        std.text.push_i64(mut message, expected)
+        errors.add(field, message)
+    }
+}
+
+/// Require an integer to differ from `other` (numericality `other_than`).
+pub fn Errors.other_than(mut errors: Errors, field: str, value: i64, other: i64) {
+    if value == other {
+        let message: str = "must be other than "
+        std.text.push_i64(mut message, other)
+        errors.add(field, message)
+    }
+}
+
+/// Require an integer to be odd (numericality `odd`).
+pub fn Errors.odd(mut errors: Errors, field: str, value: i64) {
+    if value % 2 == 0 { errors.add(field, "must be odd") }
+}
+
+/// Require an integer to be even (numericality `even`).
+pub fn Errors.even(mut errors: Errors, field: str, value: i64) {
+    if value % 2 != 0 { errors.add(field, "must be even") }
+}
+
+/// Return the messages recorded for one field, in insertion order (Rails' `errors[:field]`).
+pub fn Errors.field_errors(errors: Errors, field: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for item in errors.items {
+        if item.field == field { out.push(item.message.clone()) }
+    }
+    out
+}
+
+/// Remove all accumulated errors.
+pub fn Errors.clear(mut errors: Errors) {
+    errors.items.clear()
+}
+
+/// Load one optional row by its integer primary key.
+pub fn find<T: sql.Row>(table: str, id: i64) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM ${sql.ident(table)} WHERE ${sql.ident("id")} = $id".query_opt<T>()?
+}
+
+/// Load all rows from a checked table name.
+pub fn all<T: sql.Row>(table: str) -> Vec<T> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM ${sql.ident(table)}".query_as<T>()?
+}
+
+/// Count all rows in a checked table name.
+pub fn count(table: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM ${sql.ident(table)}".scalar<i64>()?
+}
+
+/// Load at most one row for a foreign key. Multiple matches are a decode error.
+pub fn related_one<T: sql.Row>(table: str, foreign_key: str, id: i64) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM ${sql.ident(table)} WHERE ${sql.ident(foreign_key)} = $id".query_opt<T>()?
+}
+
+/// Return the row with the smallest integer id, if one exists.
+pub fn first<T: sql.Row>(table: str) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM ${sql.ident(table)} ORDER BY ${sql.ident("id")} ASC LIMIT 1".query_opt<T>()?
+}
+
+/// Return the row with the largest integer id, if one exists.
+pub fn last<T: sql.Row>(table: str) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM ${sql.ident(table)} ORDER BY ${sql.ident("id")} DESC LIMIT 1".query_opt<T>()?
+}
+
+/// Return all rows matching a text value, using a bound parameter.
+pub fn where_text<T: sql.Row>(table: str, column: str, value: str) -> Vec<T> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM ${sql.ident(table)} WHERE ${sql.ident(column)} = $value".query_as<T>()?
+}
+
+/// Find by an explicitly named integer key, for legacy primary keys.
+pub fn find_by_key<T: sql.Row>(table: str, key: str, id: i64) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM ${sql.ident(table)} WHERE ${sql.ident(key)} = $id".query_opt<T>()?
+}
+
+/// Find the first row with a matching text field.
+pub fn find_by_text<T: sql.Row>(table: str, column: str, value: str) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM ${sql.ident(table)} WHERE ${sql.ident(column)} = $value LIMIT 1".query_opt<T>()?
+}
+
+/// Find the first row matching every column/value pair — the analog of Rails' `find_by(hash)`.
+/// Filters are ANDed and each value is bound as a parameter. An empty list matches an
+/// arbitrary row, like `take`.
+pub fn find_by<T: sql.Row>(table: str, filters: [Assign]) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    let conditions: Vec<sql.Query> = []
+    for filter in filters {
+        conditions.push(sql.eq(sql.ident(filter.column), filter.value))
+    }
+    let predicate = sql.where_all(conditions)
+    sql"SELECT * FROM ${sql.ident(table)} $predicate LIMIT 1".query_opt<T>()?
+}
+
+/// Delete rows matching an integer key, without model callbacks.
+pub fn delete_by_key(table: str, key: str, id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM ${sql.ident(table)} WHERE ${sql.ident(key)} = $id".exec()?
+}
+
+/// Find a single record by integer primary key, failing when missing.
+pub fn find_required<T: sql.Row>(table: str, key: str, id: i64) -> T needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM ${sql.ident(table)} WHERE ${sql.ident(key)} = $id".query_one<T>()?
+}
+
+/// Return an arbitrary row if one exists, without imposing an order.
+pub fn take<T: sql.Row>(table: str) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM ${sql.ident(table)} LIMIT 1".query_opt<T>()?
+}
+
+/// Insert a row without running validations, returning the affected row count. This is the raw
+/// insert path; use `save` when validation and persistence-state tracking are wanted.
+pub fn insert<T: Model>(model: T) -> i64 needs { sql.Db } fails { sql.Error } {
+    Model.insert_query<T>(model).exec()?
+}
+
+/// Insert many rows in one or a few statements, without validations or callbacks. `cols` names
+/// the columns in order; `encode` pushes each row's values as SQL `Val`s in the same order. The
+/// encoder must be infallible: use `sql.int`, `sql.text`, and the other `sql` value
+/// constructors (for fallible conversions, call `sql.insert_many` directly). Empty `rows`
+/// inserts nothing and returns 0. Multi-chunk inserts run inside one transaction and roll back.
+pub fn insert_all<R>(table: str, cols: [str], rows: [R], encode: |R, mut Vec<sql.Val>| -> () from { encode }) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.insert_many(table, cols, rows, encode)?
+}

@@ -1,0 +1,314 @@
+# BloodRecord
+
+BloodRecord is an experimental, Rails-inspired ORM prototype for Blood 0.0.25. It is **not yet a clone of Active Record**. Blood and its SQL adapters are pre-alpha. The sections below describe the current API and its limitations; they are not a promise of Rails compatibility.
+
+## Setup and verification
+
+Install Blood 0.0.25 and Clang 16 or newer, then run:
+
+```sh
+blood pkg lock
+blood check
+blood test --engine native
+blood lint
+```
+
+On this workstation, Blood 0.0.25 is also available at `.blood/toolchain/blood`; add `$PWD/.blood/toolchain` to `PATH` while in the project directory to use the commands above. The local toolchain and official Blood skill in `.blood/skills/blood` are ignored by Git and must be installed separately on other machines.
+
+The package depends on Blood's `sql` and `sql.sqlite`. Tests use in-memory SQLite. The suite has been run on macOS arm64 with Blood 0.0.25 and Clang. PostgreSQL has not been tested in this project.
+
+## Models and persistence
+
+A model implements `Model`: its validation returns `Errors`; its insert and update functions build `sql.Query` values. Blood traits are pure, so database operations execute in BloodRecord, not inside the trait methods. Declare fields and SQL explicitly; there is no schema introspection. `model_identifier` converts ASCII names and dotted namespaces to snake case, and `table_name` adds common English plural endings and a small list of irregular words. This is not the full Rails inflector. `Relation.for_model` uses that convention; model table annotations remain explicit.
+
+```blood
+@derive(sql.Table, Eq, Show)
+@sql.Table(name: "users")
+pub struct User {
+    pub id: i64,
+    pub email: str,
+}
+
+impl bloodrecord.Model for User {
+    fn validate(user: User) -> bloodrecord.Errors {
+        let errors = bloodrecord.Errors.new()
+        errors.presence("email", user.email)
+        errors
+    }
+    fn insert_query(user: User) -> sql.Query {
+        sql"INSERT INTO users(id, email) VALUES(${user.id}, ${user.email})"
+    }
+    fn update_query(user: User) -> sql.Query {
+        sql"UPDATE users SET email = ${user.email} WHERE id = ${user.id}"
+    }
+}
+```
+
+Inside a `provide` scope supplying `sql.Db`, use `save(model, .New)` or `save(model, .Persisted)`. It returns `SaveResult.Invalid(errors)` without executing a write if validation fails, or `SaveResult.Saved(affected_rows)` when the query succeeds. Database errors propagate as `sql.Error`. `Saved(0)` does not mean a record was inserted or updated.
+
+Alternatively, `Record.new(model)` begins in `.New` state, and `Record.persisted(model)` starts in `.Persisted`. `record.save()` selects the query based on that state and sets `.Persisted` after a write affecting exactly one row. `record.value` holds the model. Models implementing `DeletableModel` can use `record.delete()` to execute a caller-supplied delete query; exactly one deleted row marks the record `.Destroyed`, and saving or deleting a destroyed record fails. The query must target a unique row; it does not run callbacks. The ordinary `save()` does not retrieve generated IDs. The wrapper does not automatically restore its state if an enclosing transaction later rolls back. Reload or discard it after rollback.
+
+For generated IDs, a model can also implement `ReturningModel` and `sql.Row`, and define `insert_returning` and `update_returning` queries with `RETURNING`. Call `record.save_returning()` to validate, execute the relevant query, replace the model with the returned row, and mark it persisted. An invalid model is returned as `ReturningResult.Invalid(errors)`; a database error or no returned row leaves the in-memory record unchanged. This operation does not invoke SQL callbacks and has not been verified against PostgreSQL.
+
+**Transactions:** `save_returning` starts a write transaction and requires exactly one returned row; query and decoding failures cause a rollback. For nested transactions, provide the SQL package’s `sql.InTx` layer correctly. Discard or reload the wrapper after an outer rollback. The implementation is tested with SQLite; PostgreSQL requires integration tests.
+
+Queries supplied by model authors must use bound values, a correctly scoped `WHERE` for updates, and a database unique constraint where uniqueness is required. BloodRecord does not inspect or restrict these queries. Directly calling the `sql.Table` CRUD methods bypasses BloodRecord validation.
+
+## Timestamps
+
+A model may implement `TimestampedModel.with_timestamps(model, now, is_new)` and return an updated model. `Record.save_timestamped()` obtains the UTC wall clock from `std.sys.Clock`, formats it as RFC3339, and invokes that method before validation and persistence. The model decides how to set its fields and supply them in SQL. The record value and state change only after a successful write affecting exactly one row. This is opt-in and does not run the SQL callback path. The wrapper must still be reloaded or discarded if an outer transaction rolls back.
+
+## Validation
+
+`Errors.new()` accumulates field errors. Methods include `add`, `presence`, `absence`, `acceptance`, `confirmation`, `min_bytes`, `max_bytes`, `length_is`, `in_range`, `format`, `inclusion`, `exclusion`, the numericality comparisons `greater_than`, `greater_than_or_equal_to`, `less_than`, `less_than_or_equal_to`, `equal_to`, `other_than`, `odd`, `even`, plus `is_empty`, `count`, `all`, `full_messages`, `field_errors` (one field's messages, Rails' `errors[:field]`), and `clear`. Length methods count UTF-8 **bytes**, not characters. The numericality helpers take typed `i64` values, so a typed integer field is always numeric by construction (`only_integer` is meaningless for `i64` fields; `in_range` covers an inclusive interval). Blood has no regex in its standard library, so `format` takes a caller-supplied predicate closure (`|str| -> bool`) plus a message; use it for pattern checks you implement yourself. `inclusion`/`exclusion` are generic over any `std.Eq` type, including `str` and integers. `full_messages` renders each error as `"field message"` for display, and every helper's message can be replaced by calling `add` directly. Validation only runs automatically through BloodRecord `save` or `Record.save`; validation errors are not attached to the underlying model.
+
+Rails' declarative `validates :field, ...` macros need runtime reflection to discover fields, which Blood lacks; the BloodRecord equivalent is calling these helpers explicitly inside `Model.validate`, which is also where custom validations (`validate :method`) and conditional validations (`:if`/`:unless` — plain `if` statements) live. Rails' `:allow_nil`/`:allow_blank` options map to guarding the helper call on the model value (typed Blood fields are non-null by default; use `Option<str>` fields or an `if !value.is_empty()` guard). The `:on` create/update contexts and `validates_associated` are not implementable: the pure `Model.validate` trait receives no persistence state and there is no association reflection.
+
+Uniqueness needs the database, so it lives outside the pure `Model` trait: `validate_unique(table, rules, errors)` runs one `COUNT` per `UniqueRule { column, value, exclude_id, scopes }` and adds `"has already been taken"` per violated rule; `save_unique(model, state, table, rules)` validates, checks uniqueness, and writes in one call. Pass `.None` for `exclude_id` when inserting and the row's own `id` when updating. `scopes` is a list of `UniqueScope { column, value }` pairs narrowing the check to matching rows — the analog of `uniqueness: { scope: }`. Case-insensitive uniqueness (`case_sensitive: false`) is not implemented; SQLite's `=` is case-sensitive for text.
+
+`Record.save_bang()` is the analog of Rails' `save!`: it fails with `InvalidRecord { errors }` instead of returning `.Invalid`, so `try`/`catch` around it surfaces validation failures as errors. `insert(model)` writes a row without running validations. `insert_all(table, cols, rows, encode)` bulk-inserts rows in one or a few statements (chunked, transactional on SQLite) through an infallible encoder closure; for fallible value conversion call `sql.insert_many` directly.
+
+## Queries
+
+The standalone helpers are `find<T>(table, id)`, `find_required<T>(table, key, id)`, `take<T>(table)`, `find_by_key<T>(table, key, id)`, `find_by_text<T>(table, column, value)`, `find_by<T>(table, filters)` (the first row matching every `Assign { column, value }` pair, AND-combined — the analog of `find_by(hash)`; an empty list behaves like `take`), `all<T>(table)`, `count(table)`, `first<T>(table)`, `last<T>(table)`, and `where_text<T>(table, column, value)`. `find` returns `None` when missing, unlike Rails `find`. `first` and `last` order by an `id` column; the generic `find` uses an integer `id`. `find_by_key` supports an explicitly named integer key.
+
+`Relation` provides composable filters on a mutable query object:
+
+```blood
+let relation = bloodrecord.Relation.new("users")
+relation.where_text("email", "ada@example.com")
+relation.where_int("id", 1)
+relation.order_desc("id")
+relation.limit(10)
+let users = relation.all<User>()?
+```
+
+Filters are combined with AND; `where_null` and `where_not_null` support null checks. Beyond equality, relations support `where_ne`, `where_gt`, `where_ge`, `where_lt`, `where_le`, `where_like`, `where_in`, `where_not_in`, and `where_any` (an OR group of `sql.Query` predicates, AND-combined with the other filters; build the predicates with the `sql` clause helpers such as `sql.eq`/`sql.gt`). Order clauses follow their insertion order, and a negative limit fails with `sql.Error.Usage`. Values are bound and identifiers are validated by `sql.ident`. These methods mutate the relation; they do not currently implement Rails' immutable chainable relation API. Results load eagerly. `relation.count()` and `relation.exists()` respect both filters and the relation limit; ordering affects neither — count emits a direct `COUNT(*)` unless a limit or offset forces the subquery, and exists stops at the first row with `SELECT 1 ... LIMIT 1`. Generic comparison values need explicit types at the call site (for example an `i64` suffix on literals), because Blood does not infer literal types for generic parameters.
+
+Relations also support `where_between(column, low, high)` — an inclusive range, the analog of `where(age: 20..30)` — and `offset(count)`, the analog of `offset`/`skip`. Portable SQL requires a limit next to an offset: a bare offset fails with `sql.Error.Usage` (several engines refuse `OFFSET` without `LIMIT`), and negative limits or offsets fail the same way. `Relation.pluck<T>(relation, column)` loads one column as a typed `Vec<T>` (the analog of `pluck`; an `ids` list is a pluck of the id column) and honors ordering, limit and offset. Calculations — `Relation.sum<T>`, `Relation.average<T>`, `Relation.minimum<T>` and `Relation.maximum<T>` (the analogs of `sum`/`average`/`minimum`/`maximum`) — aggregate the filtered set, ignore ordering and limits, and return `.None` for an empty set where Rails returns `0`/`0.0`.
+
+`delete_by_key(table, key, id)` executes a direct scoped delete and returns affected rows. `Relation.delete_all()`, `Relation.update_all_text(column, value)`, and `Relation.update_all(assigns)` modify all rows matching the relation filters; `Assign { column, value }` carries a bound `sql.Val`, so several columns update in one statement. `Relation.delete_query()` exposes the scoped `DELETE` for composition inside `sql.tx_write`. Bulk writes reject relations without filters and reject ordering or limits; they do not run validation, callbacks or dependent handling. A generic `update(hash)`-style attribute update is impossible without reflection: mutate fields and `save`, or use `update_all` for bulk sets.
+
+Mapping of the [Query Interface guide](https://guides.rubyonrails.org/active_record_querying.html):
+
+| Rails | BloodRecord |
+| --- | --- |
+| `find(id)` / `find_by(id)` | `find<T>(table, id)` — `.None` when missing |
+| `find_by(hash)` / `find_by!` | `find_by<T>(table, [Assign])` — `.None` when missing; `find_required<T>` is the failing single-key variant |
+| `take` / `first` / `last` | `take<T>` / `first<T>` / `last<T>` |
+| Dynamic finders (`find_by_email`) | Impossible without reflection; use `find_by_text` / `find_by_key` / `find_by` |
+| `find_by_sql` / `select_all` | `sql"..."query_as<T>()?` — the interpolator binds parameters, so this is the safe form |
+| `pluck` / `pick` / `ids` | `Relation.pluck<T>(relation, column)`; `pick` = pluck with `limit(1)` and take the first |
+| `exists?` / `any?` / `many?` | `relation.exists()` and `count()` comparisons |
+| `find_each` / `find_in_batches` | No dedicated helper; loop with `offset` + `limit`, or keyset pagination (`where_gt(id, cursor)` + `order_asc(id)`) |
+| `where` string conditions with binds | The `sql"..."` interpolator with `$param` — safer than string interpolation by construction |
+| `where.not` | No generic NOT clause in the `sql` package; use the negation predicates (`where_ne`, `where_not_in`, `where_not_null`) or `sql.unsafe_raw` for arbitrary negations |
+| `where(range)` | `where_between(column, low, high)` (inclusive); beginless/endless/exclusive ranges = chained comparisons |
+| `order` / `limit` / `offset` | `order_asc` / `order_desc` (chainable), `limit(n)`, `offset(n)` — offset requires limit |
+| `select` (partial columns) | Impossible without a projection clause; `pluck` covers one column, several columns = a custom `sql.Row` struct over raw SQL |
+| `group` / `having` | No GROUP BY clause in the `sql` package; the tested pattern is raw SQL + a `sql.Row` struct (`sql"SELECT user_id, COUNT(*) AS total FROM posts GROUP BY user_id".query_as<PostCount>()?`) |
+| `count` / `average` / `minimum` / `maximum` / `sum` | `relation.count()` and `Relation.average` / `Relation.minimum` / `Relation.maximum` / `Relation.sum` |
+| Scopes (lambdas, defaults, merging) | A function returning a `Relation` is a scope — `has_many` uses exactly this pattern; there is no scope registry and no clause merging |
+| `unscope` / `reorder` / `rewhere` / `only` / `except` | Impossible without reflection; relations are values, so build the desired relation from scratch |
+| Null relation / `readonly` / `strict_loading` | No such concept |
+| Optimistic locking | `LockableModel` + `save_locked` (see Optimistic locking below) |
+| Pessimistic locking (`lock`) | Impossible — SQLite has no row-level locks |
+| `joins` / `left_outer_joins` / `where.associated` / `where.missing` | `through` covers join-table fetching; arbitrary joins = raw SQL with a `sql.Row` struct |
+| `preload` / `includes` (anti-N+1) | `preload_has_many` (see Associations) |
+| `eager_load` | Raw SQL with a JOIN, decoded with `query_as` |
+| Enums | No Rails-style enum registry; Blood's native `enum` plus explicit `FromVal`/`ToVal` implementations is the path (models write explicit queries anyway) |
+| `explain` | No dedicated support |
+| Query cache | None |
+| Lazy evaluation | Same semantics: a `Relation` is lazy until `.all()`, `.count()` or `.exists()` |
+
+## Associations
+
+Blood has no runtime reflection, so associations are never declared on a model — they are explicit helpers that take table and column names. Each helper maps to a Rails association form; all keys are explicit integer keys.
+
+At the rawest level, `related<T>(table, foreign_key, id)` fetches matching rows and `related_one<T>(...)` returns an optional row or a decode error if more than one matches; the helpers below build on the same explicit-key idea.
+
+| Rails | BloodRecord |
+| --- | --- |
+| `belongs_to :author` (presence required) | `belongs_to_required<T>(table, primary_key, foreign_id)` — fails when the parent row is missing |
+| `belongs_to :author, optional: true` | `belongs_to<T>(table, primary_key, optional_id: Option<i64>)` — `.None` resolves to `.None` |
+| `has_many :books` | `has_many(table, foreign_key, id)` → `Relation`: chain with every `Relation` operator (`where_text`, `where_gt`, `where_like`, `where_in`, `order_asc/desc`, `limit`, `where_any`…), so association scopes and `collection.where` chain naturally; `Relation.count`/`exists`/`all` cover `size`/`exists?` |
+| `has_one :account` | `has_one<T>(table, foreign_key, id)` → `Option<T>` |
+| `has_many :through` / `has_and_belongs_to_many` | `through<T>(table, target_key, join_table, join_target_key, join_owner_key, owner_id)` → `Vec<T>`; create the join table with `create_join_table(first, second, table_name)` |
+| `has_one :through` | `has_one_through<T>(...)` — same join shape, limited to one row |
+| polymorphic `has_many` (`as: :commentable`) | `polymorphic_has_many(table, type_column, id_column, type_value, owner_id)` → `Relation`; `polymorphic_has_one<T>(...)` → `Option<T>`. Schema side: `TableBuilder.polymorphic_references(name)` adds `<name>_type` + `<name>_id` |
+| `dependent: :destroy` | `destroy_with_dependents(record, dependents)` — bulk-deletes each scoped `Relation` then the parent, in one transaction (no per-child validation or callbacks) |
+| `dependent: :nullify`, `collection.delete`, `collection.clear` | `nullify(relation, foreign_key)` — sets the foreign key to NULL across a filtered relation |
+| `preload` (anti-N+1) | `preload_has_many(table, foreign_key, parent_ids, key_of)` — one batched query, `Map` from parent key to children |
+| `foreign_key: true`, `index: true` | `TableBuilder.references(name, ref_table)` (foreign keys are enforced by bsqlite — an orphan insert fails) and `add_reference` (column + index on existing tables) |
+| self joins | the same helpers with the same table on both sides |
+
+Not implementable in Blood, by the reflection/lifecycle limits documented elsewhere: the declarative macros themselves (`has_many :books` generating methods), `inverse_of` (no inverse resolution — you always pass the foreign key explicitly), association caching with `reload_`/`reset_` (nothing is cached; every helper call queries), `counter_cache` (cannot set the counter field without reflection), `autosave`/`accept_nested_attributes` (no reflection or mass assignment), `touch:` (no `touch` — use `save_timestamped`), association callbacks (the model-side `LifecycleModel`/`SqlCallbacks` cover the record's own lifecycle), `collection=`/`collection_singular_ids=` assignment and `build_`/`create_` on associations (construct the child struct explicitly and save it), and Single Table Inheritance and delegated types (no struct inheritance or reflection — a discriminator column plus explicit queries is the workaround).
+
+## Optimistic locking
+
+A model may carry a `lock_version` field and implement `LockableModel` (`lock_version` and `with_bumped_lock`). Its `update_query` must set `lock_version = <current> + 1` and scope its `WHERE` with `lock_version = <current>`. `Record.save_locked()` validates, then updates only while the row still matches the in-memory version: zero matching rows means another writer got there first and the result is `.Stale` with nothing written; on success the in-memory version is bumped. New records insert normally. There is no automatic schema or query generation for the lock column; the model author owns both the query and the field.
+
+## Callbacks
+
+Models may implement `LifecycleModel` for the Rails callback lifecycle: `before_validation`, `after_validation`, `before_save`, `after_save`, `before_create`, `after_create`, `before_update`, `after_update`, `before_destroy` and `after_destroy`. Every hook has a default no-op body — implement only the hooks you need. A hook receives the model as a read view and returns `Option<Self>`: `.None` means unchanged, `.Some(copy)` replaces the model — `save_lifecycle(model, state)` / `Record.save_lifecycle()` thread the returned copies through the write in Rails' order (`before_validation` → validate → `after_validation` → `before_save` → `before_create`/insert/`after_create` or `before_update`/update/`after_update` → `after_save`) and adopt the final model back into the record. `destroy_lifecycle(model)` / `Record.destroy_lifecycle()` run `before_destroy` → delete → `after_destroy`.
+
+To halt an operation from a `before_*` hook — Rails' `throw :abort` — `fail CallbackAbort { message }`: on save it becomes `.Invalid` with the message on the `"base"` field and nothing is written; on destroy it propagates as an error and the row survives. The `Record` wrappers only borrow the record's value, so an aborted or invalid save leaves it untouched and still usable. `after_*` hooks cannot abort (the write or delete has already happened), and `after_destroy`'s returned copy is not threaded anywhere. Conditional callbacks (`:if`/`:unless`) are plain `if` statements inside the hook body; multiple conditions compose with `&&`.
+
+Hooks are pure functions of the model — Blood traits cannot declare `needs` — so they cannot touch the database; this mirrors Rails' own guidance to avoid side effects inside callbacks. For SQL statements around the write, implement `SqlCallbacks.before_save` / `SqlCallbacks.after_save` returning ordered lists of `sql.Query`: `save_with_callbacks(model, state)` validates first and executes the before queries, write, and after queries in a single write transaction, rolling back on any failure or on a row count other than one. `Record.save_with_callbacks` updates the record state on success. `SqlDestroyCallbacks` with `Record.destroy()` does the same for deletion. Ordinary `save`, bulk operations and direct `sql.Table` operations invoke no hooks. For nested transactions the caller must correctly bind the SQL package's `sql.InTx`; see the SQL package documentation.
+
+Not implementable in Blood, by the same reflection/lifecycle limits as elsewhere: `around_save`/`around_create`/`around_update`/`around_destroy` (no `yield` chaining — compose manually: do the pre-work, call the inner save, do the post-work), `after_initialize` and `after_find` (struct literals and generic finders have no hook points — call a normalizing function after construction or find), `after_touch` (no `touch`; use `save_timestamped`), `after_commit`/`after_rollback` (the SQL package commits inside `tx_write` with no post-commit registry — `SqlCallbacks` after-hooks run inside the transaction, the closest available semantics), association callbacks and cascading (no association reflection; `destroy_with_dependents` cascades explicitly), and `ActiveRecord::Suppressor` (no dynamic suppression registry).
+
+## Schema and migrations
+
+`create_table_sql<T: sql.Table>(dialect)` renders DDL using Blood SQL metadata. `create_table<T: sql.Table>()` executes it using the active `sql.Db` dialect; it does not register a migration. DDL generated for SQLite and PostgreSQL is checked by tests, but only SQLite has been executed against a live database here.
+
+A procedural schema DSL — the analog of a Rails `create_table` block — is available through `TableBuilder`, with no reflection: every column is declared explicitly.
+
+```blood
+let b = bloodrecord.TableBuilder.new("widgets")
+b.id()                                        // id INTEGER NOT NULL PRIMARY KEY
+b.column("email", "TEXT", false, true, .None) // NOT NULL, UNIQUE
+b.integer("user_id")
+b.timestamps()                                // created_at, updated_at TEXT
+bloodrecord.create_built_table(b)?
+```
+
+Typed helpers exist for `string`/`text`, `integer`, `bigint`, `real`, `boolean`, and `timestamps`; `column(name, sql_type, nullable, unique, default_expr)` is the explicit escape hatch (`sql_type` and `default_expr` are trusted fragments emitted verbatim — never bound values). `to_sql(dialect)` renders the statement with dialect-correct identifier quoting and fail-closed identifier validation, `create_built_table` executes it, and `index_sql`/`create_index` render and execute `CREATE [UNIQUE] INDEX`. As with `create_table`, none of this records a migration; call it from a migration's `up` or manage the ledger yourself.
+
+`TableBuilder` also covers the association and key shapes of the Rails migration guide: `references(name, ref_table)` adds a `<name>_id INTEGER REFERENCES <ref_table>(id)` column (in SQLite a foreign key must be declared at table creation), `polymorphic_references(name)` adds `<name>_type TEXT` and `<name>_id INTEGER`, and `primary_key(cols)` declares a table-level composite primary key. `create_join_table(first, second, table_name)` renders and creates a HABTM join table with two NOT NULL `<table>_id` columns, named in lexical order unless `table_name` is given.
+
+Schema changes on existing tables mirror the Rails `SchemaStatements` helpers that SQLite can express without a table rebuild: `add_column`, `remove_column`, `rename_table`, `rename_column`, `set_column_null` (the `change_column_null` analog, native to bsqlite), `remove_index`, and `add_reference` (column plus index, Rails' default). Each has a pure `*_sql(..., dialect)` renderer and a `needs { sql.Db }` executor; none records a migration. Changing a column's type or default, or dropping a foreign key, requires a 13-step table rebuild in SQLite and is not implemented — the documented workaround is a new table, `INSERT INTO ... SELECT`, drop, and rename, all of which exist as primitives.
+
+
+`bloodrecord.migrate` delegates to `sql.migrate` and takes an ordered list of `sql.Migration` values:
+
+```blood
+let migrations: Vec<sql.Migration> = [
+    sql.Migration {
+        version: 1,
+        name: "create_users",
+        up: "CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL)",
+    },
+]
+let applied = bloodrecord.migrate(migrations)?
+```
+
+The SQL package maintains a checksummed `schema_migrations` ledger and applies new versions in transactions. `rollback_created_table(migration, table)` can reverse the latest applied migration when dropping that table is its complete inverse. It checks the version and checksum and executes the drop and ledger deletion atomically. The caller is responsible for choosing the correct table and confirming that the migration has no other effects; the function does not infer these from SQL. Run only one migrator at a time.
+
+For reversible migrations, `ReversibleMigration { version, name, up, down }` pairs an `up` script with a `down` statement list. `migrate_reversible(migrations)` applies them forward-only exactly like `migrate` (the ledger checksums `up`, like Rails). `rollback_last(migrations)` and `rollback_steps(migrations, steps)` revert the newest applied migrations: for each one they verify the stored `up` checksum, run the `down` statements, and delete the ledger row in one transaction — the analog of `db:rollback` and `db:rollback STEP=n`. `down` statements are trusted migration SQL (the same trust model as Rails' `execute`). Migration status is available through `applied_versions()` and `pending_versions(migrations)`, and `schema_dump()` reports the stored DDL of every user table and index from `sqlite_master` (SQLite-specific) — an honest dump of what the database holds, not a typed `schema.rb` reconstruction.
+
+What the Rails guide offers that Blood cannot: `rails generate` migration files (Blood has no code generation), the `change` method's automatic reversal and `reversible` blocks (BloodRecord migrations carry an explicit `down` instead), and `throw :abort` to cancel a revert (a failing `down` statement already rolls the transaction back). Column modifiers like `comment`, `collation`, `limit`, `precision`, and `scale` are MySQL/PostgreSQL features or no-ops in SQLite. Running specific migrations, multiple environments, and seed-data tooling are application concerns outside this library; data migrations are plain `up`/`execute` SQL.
+
+## Active Record Basics coverage
+
+| Feature | Current status |
+| --- | --- |
+| Typed models and explicit table names | Partial: `sql.Table` and `Model` |
+| Naming, namespaces and inflection conventions | Partial: ASCII snake case and limited English pluralization |
+| Configurable primary key | Explicit integer key for query helpers; `sql.Table` supports its own annotations |
+| Object creation and persistence state | Partial: `Record`, opt-in generated ID retrieval and destroyed state |
+| Create, read, update and delete | Partial: explicit model queries, SQL derive helpers and direct scoped delete |
+| Filtering, ordering and limits | Partial: equality, comparison, inclusive ranges, LIKE, IN lists, OR groups, null checks, ordering, limit and offset, pluck and calculations; no partial select, group/having or dynamic finders |
+| Bulk writes and deletes | Partial: filtered multi-column and text updates, deletes, bulk insert, without callbacks |
+| Validations | Partial: presence/absence, acceptance, confirmation, byte length, range and numericality comparisons, format predicate, inclusion/exclusion, scoped uniqueness checks, `full_messages`, bang and unchecked save |
+| Callbacks | Partial: `LifecycleModel` with the full Rails save/create/update/destroy order, model-threading hooks, `throw :abort` via `CallbackAbort`, plus opt-in SQL hooks within a transaction; no around/after_commit/association callbacks |
+| Migrations | SQL migrations with checksummed ledger, reversible up/down with step rollback, migration status, schema dump, procedural table/index/ALTER DSL |
+| Associations | Explicit helpers for belongs_to/has_one/has_many/through/has_one_through/polymorphic, nullify and dependent destroy, batched eager loading; no declarative associations, STI or delegated types |
+| Timestamps | Partial: opt-in UTC timestamped saves through `TimestampedModel` |
+| Optimistic locking | Partial: opt-in `lock_version` through `LockableModel` and `Record.save_locked` |
+| STI, polymorphism, counter caches | Not implemented: impossible without runtime reflection or struct inheritance |
+
+Tests cover model validation and state, basic CRUD, query parameter binding and identifier rejection, associations through helpers, relation filtering, and migration application. They do not establish full Rails parity or production readiness.
+
+## File-backed SQLite workload benchmark
+
+Measured on 2026-12-28 on macOS 15.4.1 arm64, Blood 0.0.25 and Apple Clang 17.0.0. **This original run used the default development mode (`--dev`, -O0); it does not represent optimized performance.** This is one local run, not a general throughput guarantee or a comparison with Rails. The database layer was Blood's `sql.sqlite.Open` (bsqlite), with its default WAL and `synchronous=NORMAL` configuration; no concurrent clients were used.
+
+The data set contains 1,000 customers, 100 products and 1,000,000 orders. Every synthetic order references one customer and one product and has a quantity. An index was created on `orders.customer_id`. Customers and products were inserted using SQL; each order was validated and inserted through `bloodrecord.save(order, .New)` in **one transaction**, including its final commit. The benchmark does not use `Record.save`, callbacks, generated IDs or timestamped saves.
+
+| Measurement | Result |
+| --- | ---: |
+| Create schema and seed customers/products | 0.109 s |
+| Validate and insert 1,000,000 orders, including commit | 164.467 s |
+| Mean insertion rate | 6,080 orders/s |
+| 1,000 indexed `has_many(...).count()` queries | 6.916 s total |
+| Mean time per count query | 6.916 ms |
+| Mean count-query rate | 144.6 queries/s |
+| Database file after close | 34,934,784 bytes (33.32 MiB) |
+
+The timings exclude compilation, opening the database, and the verification after the timed queries. A separate read-only check with Python's SQLite confirmed the three row counts, `PRAGMA integrity_check = ok`, no rows from `PRAGMA foreign_key_check`, and use of `idx_orders_customer` for a customer lookup. This verifies the resulting file with a second SQLite implementation; it does not benchmark PostgreSQL, concurrent readers/writers, crash recovery or one transaction per order. `synchronous=NORMAL` has different durability characteristics from `FULL`.
+
+The local database is `.blood/benchmarks/orders_20261228_1m.sqlite` and is ignored by Git. To reproduce, choose a **new, nonexistent** database path and run from the project directory:
+
+```sh
+mkdir -p .blood/benchmarks
+BLOOD_NO_VERDICT_CACHE=1 \
+BLOODRECORD_BENCH_DB=.blood/benchmarks/orders_new_run.sqlite \
+BLOODRECORD_BENCH_ORDERS=1000000 \
+  .blood/toolchain/blood test --engine native --show-output -k 'file-backed order workload benchmark'
+```
+
+The benchmark in `benchmark_tests.blood` refuses to overwrite an existing path. Without `BLOODRECORD_BENCH_DB`, the workload is not executed. Output reports `orders`, `seed_ns`, `insert_ns`, and `queries_ns`; the elapsed durations are in nanoseconds and cover schema/seed, order insertion plus commit, and the 1,000 count queries. Add `--release` to measure optimized native code. Results will vary by machine and workload; the one-million-row run took roughly three minutes on this machine.
+
+### Local comparison with Rails Active Record
+
+On the same machine on 2026-12-28, a separate SQLite file was populated with the same schema, 1,000 customers, 100 products and one million identically distributed orders. The Rails run used Ruby 3.4.13, Active Record 7.0.10, sqlite3 gem 1.7.3 and SQLite 3.45.2. Rails used `create!` with a numericality validation, in one transaction. The Rails SQLite adapter and Blood bsqlite both used file databases with WAL, `synchronous=NORMAL`, foreign keys and the same index. This is one run of each, performed sequentially.
+
+| Measurement | BloodRecord + bsqlite | Active Record + SQLite C |
+| --- | ---: | ---: |
+| Insert and commit 1,000,000 validated orders | 164.467 s | 115.138 s |
+| Mean insertion rate | 6,080 orders/s | 8,685 orders/s |
+| 1,000 counts by customer | 6.916 s | 0.140 s |
+| Mean count latency | 6.916 ms | 0.140 ms |
+
+Active Record's insertion throughput was about 1.43 times BloodRecord's in these two runs. The 1,000 counts were about 49.5 times faster for the Rails stack in this particular test. These are **stack-level results**, not an isolated ORM comparison: BloodRecord uses the pre-alpha Blood bsqlite engine, while Rails uses the SQLite C library. The validation implementations and generated count SQL also differ: Rails uses a direct `COUNT(*)`, while BloodRecord counted a subquery in these original runs; today `Relation.count` emits a direct `COUNT(*)` whenever the relation has no limit or offset (the benchmark's shape) and keeps the subquery only to preserve limit/offset semantics. SQLite C's `EXPLAIN QUERY PLAN` uses the covering customer index for both SQL forms; that plan does not describe bsqlite's execution.
+
+A separate follow-up run on the BloodRecord database, using bsqlite for both variants in development mode before the count optimization, took 4.461 s for 1,000 direct SQL counts and 6.682 s for 1,000 `Relation.count` calls, with identical total counts. These single sequential measurements suggest that both the query path and backend warrant profiling, but they do not establish root cause. The comparison does not cover concurrency, callbacks, timestamps, separate transactions per order, PostgreSQL, or multiple runs and variance.
+
+Both one-million-order databases passed a read-only SQLite `integrity_check` and `foreign_key_check`, and their counts and sums of order fields matched. The Rails benchmark is `benchmarks/active_record_sqlite.rb` and requires a Rails-compatible sqlite3 gem. Example with the locally isolated gem installation:
+
+```sh
+GEM_PATH="$PWD/.blood/ruby-gems:$(gem env path)" \
+BLOODRECORD_BENCH_DB=.blood/benchmarks/rails_new_run.sqlite \
+BLOODRECORD_BENCH_ORDERS=1000000 \
+  ruby benchmarks/active_record_sqlite.rb
+```
+
+Choose a new path: the Ruby benchmark creates its database exclusively and will not overwrite an existing file. To repeat the additional Blood count comparison on an existing benchmark database:
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 \
+BLOODRECORD_READ_DB=.blood/benchmarks/orders_20261228_1m.sqlite \
+  .blood/toolchain/blood test --engine native --show-output -k 'compare count queries on existing workload database'
+```
+
+
+### Optimized run and Rails with YJIT
+
+A later run on the same machine used Blood's `--release` mode (optimized native code) and the direct count path for relations without limits or ordering. Rails was also rerun with Ruby 3.4.13 `--yjit`. Each result is a single sequential run of the same one-million-order workload and includes the final commit; this is not a statistical benchmark.
+
+| Measurement | BloodRecord dev, original | BloodRecord release, optimized count | Active Record 7.0.10 + YJIT |
+| --- | ---: | ---: | ---: |
+| Insert and commit 1,000,000 orders | 164.467 s | 11.477 s | 54.801 s |
+| Mean insertion rate | 6,080/s | 87,130/s | 18,248/s |
+| 1,000 counts by customer | 6.916 s | 0.972 s | 0.145 s |
+
+In these particular runs, optimized BloodRecord's insertion throughput was about 4.77 times Rails with YJIT; its count queries were about 6.68 times slower. The improvement over the original Blood run combines compiler optimization and the code change, so the total cannot be attributed to `Relation.count` alone. BloodRecord and Rails have different validation implementations, features, SQL, database engines (bsqlite versus SQLite C) and runtimes; these numbers compare the complete stacks. There was no concurrency and no repeated-run variance measurement.
+
+A separate release-mode diagnostic on the original million-row database compared 1,000 direct counts (0.812 s), optimized `Relation.count` calls (0.709 s) and the previous subquery SQL (0.904 s). The queries returned the same totals; measurement order and cache effects may influence this one run. A later development-mode run on the same million-row shape measured 1,000 direct counts at 4.474 s, `Relation.count` at 4.497 s (roughly 0% overhead over raw SQL) and the previous subquery SQL at 6.917 s (+54%): the fast path makes the ORM layer effectively free, and the remaining per-count cost is bsqlite's index range scan, not the query builder. The release database and the Rails YJIT database each passed read-only SQLite integrity and foreign-key checks, and their order counts and aggregate sums matched the original.
+
+Reproduce Blood release with the earlier benchmark command plus `--release` and a new file path. Reproduce Rails with the earlier Ruby command plus `ruby --yjit`, again using a new file. To compare count variants, run the earlier `BLOODRECORD_READ_DB` command with `--release`; output includes the direct, current relation and previous subquery durations. `Relation.count` keeps the subquery path for limited or offset relations, preserving their semantics; ordering never changes a count, so ordered relations count directly. `Relation.exists` stops at the first match with `SELECT 1 ... LIMIT 1` instead of counting, and rejects a bare offset like the other windowed operations.
+
+## Possible SQLite C backend (feasibility notes)
+
+The benchmark gap above is a backend gap, not an ORM gap: bsqlite (pre-alpha, pure Blood) range-scans a count in ~4.5 ms where SQLite C does it in ~0.12 ms. A future `sql.csqlite` package binding the system SQLite library through Blood's FFI would close most of that gap. This section records that the idea is feasible and how it would fit; nothing here is implemented.
+
+**Blood 0.0.25 supports the needed pieces** (`blood guide ffi`): `extern service` declares C imports; `Link { libs, lib_dirs, include_dirs, ld_flags }` links system or bundled libraries (on macOS `-Wl,-rpath,@loader_path/lib` finds a dylib bundled beside the binary); `@repr(transparent) struct H { priv raw: u64 }` is the documented handle pattern for opaque pointers like `sqlite3*`/`sqlite3_stmt*`; `std.ffi.{CStr, Ptr, MutPtr, CSize}` cover strings and buffers; and `std.os.Libc` proves the mechanism works in the standard library itself.
+
+**The `sql` package already has the seam.** The engine sits behind `pub service Db` (`dialect`, `run`, `run_batch`, begin/commit/rollback); bsqlite is one implementation. A C driver would implement the same service — `Db.run` over `sqlite3_prepare_v2` → `sqlite3_bind_*` → `sqlite3_step` → `sqlite3_column_*` → `BatchOut.Rows`, `TxMode.Immediate`/`Deferred` over `BEGIN IMMEDIATE`/`BEGIN`, and the `stmt_id` cache over prepare/finalize. `Val` maps directly onto SQLite's storage classes (null/int/real/text/blob). **BloodRecord would not change at all**: it consumes only the `Db` service, so this package's whole test suite could run unmodified against the C engine — the natural correctness test for the driver.
+
+**Dependencies it would add:** `libsqlite3` (shipped with macOS and most Linux distributions; Windows would bundle the dll in the package and rely on the rpath above) and the FFI permission chain — the driver declares `Ffi { symbols: ["sqlite3_*"] }` and consumers need `Dep { allow_ffi: true }` or a `Grant { via, allow_ffi: true }`. That friction is deliberate (FFI never activates by accident) but must be communicated.
+
+**Trade-offs:** ~30-50x faster scans, a mature engine (WAL, FTS5, EXPLAIN, virtual tables) and a battle-tested file format — against a C memory-safety boundary (leaks/UAF become possible where pure Blood cannot express them), harder WebAssembly builds, more FFI code to maintain, and the `allow_ffi` grant step. bsqlite keeps its niche as the zero-dependency pure-Blood option, and both drivers would share the same on-disk format.
+
+**Positioning:** this would be an `sql`-ecosystem package (`sql.csqlite`), not a BloodRecord change — the ORM is backend-agnostic by design. Scope estimate: ~15-20 `sqlite3.h` functions, roughly 1-2k lines of careful FFI plus tests, with the BloodRecord suite as the acceptance gate.

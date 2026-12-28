@@ -1,0 +1,147 @@
+namespace bloodrecord
+
+/// Apply ordered SQL migrations using the sql package's checksummed ledger.
+pub fn migrate(migrations: [sql.Migration]) -> u64 needs { sql.Db } fails { sql.Error } {
+    sql.migrate(migrations)?
+}
+
+/// Roll back the latest create-table migration using its verified original SQL.
+/// Only call this for a migration whose complete reverse is dropping `table`.
+/// The caller must ensure there are no concurrent migrators.
+pub fn rollback_created_table(migration: sql.Migration, table: str) needs { sql.Db } fails { sql.Error } {
+    let checksum = sql.Migration.checksum(migration.up)
+    sql.tx_write(|mut tx: sql.Tx| -> () {
+        let latest = tx.scalar_opt<i64>(sql"SELECT MAX(version) FROM schema_migrations")?
+        if latest != .Some(migration.version) { fail sql.Error.Usage }
+        let stored = tx.scalar_opt<str>(sql"SELECT checksum FROM schema_migrations WHERE version = ${migration.version}")?
+        if stored != .Some(checksum) { fail sql.Error.MigrationMismatch { version: migration.version } }
+        let _ = tx.exec(sql"DROP TABLE ${sql.ident(table)}")?
+        let _ = tx.exec(sql"DELETE FROM schema_migrations WHERE version = ${migration.version}")?
+    })?
+}
+
+/// A migration with an explicit reverse — the BloodRecord analog of Rails' `up`/`down` methods.
+/// `up` is a full SQL script (split, lexically preflighted, and applied atomically with its ledger
+/// row by `sql.migrate`). `down` is a list of single statements, each executed inside the rollback
+/// transaction; statements are trusted migration SQL (the same trust model as Rails' `execute`),
+/// run through `sql.unsafe_raw`.
+pub struct ReversibleMigration {
+    pub version: i64,
+    pub name: str,
+    pub up: str,
+    pub down: Vec<str>,
+}
+
+/// Convert to the ledger-only form `sql.migrate` consumes (the checksum covers `up`, like Rails).
+pub fn ReversibleMigration.plain(migration: ReversibleMigration) -> sql.Migration {
+    sql.Migration { version: migration.version, name: migration.name.clone(), up: migration.up.clone() }
+}
+
+/// Apply pending reversible migrations forward-only, exactly like `migrate`; `down` is never
+/// executed here and is not stored in the ledger.
+pub fn migrate_reversible(migrations: [ReversibleMigration]) -> u64 needs { sql.Db } fails { sql.Error } {
+    let plain: Vec<sql.Migration> = []
+    for migration in migrations {
+        plain.push(ReversibleMigration.plain(migration))
+    }
+    sql.migrate(plain)?
+}
+
+/// Roll back the `steps` most recently applied migrations, newest first: for each one, verify the
+/// stored `up` checksum, execute its `down` statements, and delete its ledger row, all in one
+/// transaction. Fails with `Usage` when there are fewer applied migrations than `steps`, when an
+/// applied version has no entry in `migrations` (no `down` available), or when a stored checksum
+/// no longer matches; fails with `MigrationMismatch` on a checksum mismatch. Assumes a single
+/// concurrent migrator.
+pub fn rollback_steps(migrations: [ReversibleMigration], steps: u64) -> u64 needs { sql.Db } fails { sql.Error } {
+    if steps == 0u64 { return 0u64 }
+    let ledger: i64 = sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'".scalar<i64>()?
+    if ledger == 0i64 { fail sql.Error.Usage }
+    let applied: Vec<i64> = sql.column<i64>(sql"SELECT version FROM schema_migrations ORDER BY version DESC")?
+    if applied.len() < steps { fail sql.Error.Usage }
+    for i: u64 in 0u64..steps {
+        let version: i64 = applied[i]
+        let down: Vec<str> = []
+        let checksum: str = ""
+        let known: bool = false
+        for migration in migrations {
+            if migration.version == version {
+                for statement in migration.down {
+                    down.push(statement.clone())
+                }
+                checksum = sql.Migration.checksum(migration.up)
+                known = true
+            }
+        }
+        if !known { fail sql.Error.Usage }
+        sql.tx_write(|mut tx: sql.Tx| -> () {
+            let stored = tx.scalar_opt<str>(sql"SELECT checksum FROM schema_migrations WHERE version = $version")?
+            if stored != .Some(checksum) { fail sql.Error.MigrationMismatch { version } }
+            for statement in down {
+                let _ = tx.exec(sql.unsafe_raw(statement))?
+            }
+            let _ = tx.exec(sql"DELETE FROM schema_migrations WHERE version = $version")?
+        })?
+    }
+    steps
+}
+
+/// Roll back the most recently applied migration and return its version.
+pub fn rollback_last(migrations: [ReversibleMigration]) -> i64 needs { sql.Db } fails { sql.Error } {
+    let applied = applied_versions()?
+    if applied.is_empty() { fail sql.Error.Usage }
+    let latest: i64 = applied[applied.len() - 1]
+    rollback_steps(migrations, 1u64)?
+    latest
+}
+
+/// Versions recorded in the `schema_migrations` ledger, ascending; empty when no migration has
+/// ever run. The analog of listing applied migrations.
+pub fn applied_versions() -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let ledger: i64 = sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'".scalar<i64>()?
+    if ledger == 0i64 { return [] }
+    sql.column<i64>(sql"SELECT version FROM schema_migrations ORDER BY version ASC")?
+}
+
+/// Versions in `migrations` that the ledger does not record yet, in list order — the analog of
+/// Rails' pending-migration list.
+pub fn pending_versions(migrations: [sql.Migration]) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let applied = applied_versions()?
+    let out: Vec<i64> = []
+    for migration in migrations {
+        let seen: bool = false
+        for version in applied {
+            if version == migration.version { seen = true }
+        }
+        if !seen { out.push(migration.version) }
+    }
+    out
+}
+
+@derive(sql.Row)
+priv struct SchemaDumpRow {
+    priv kind: str,
+    priv name: str,
+    priv ddl: str,
+}
+
+/// One stored schema object: `kind` is `"table"` or `"index"`, with its name and stored DDL.
+@derive(Eq, Show)
+pub struct SchemaEntry {
+    pub kind: str,
+    pub name: str,
+    pub sql: str,
+}
+
+/// Dump the stored DDL of every user table and index from `sqlite_master`, tables first (then
+/// indexes), each ordered by name. The honest analog of a Rails schema dump: it reports what the
+/// database actually holds, not a typed reconstruction. SQLite-specific (`sqlite_master`); other
+/// engines need their own catalog queries.
+pub fn schema_dump() -> Vec<SchemaEntry> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT type AS kind, name AS name, sql AS ddl FROM sqlite_master WHERE type IN ('table', 'index') AND name NOT LIKE 'sqlite_%' ORDER BY type DESC, name ASC".query_as<SchemaDumpRow>()?
+    let out: Vec<SchemaEntry> = []
+    for row in rows {
+        out.push(SchemaEntry { kind: row.kind.clone(), name: row.name.clone(), sql: row.ddl.clone() })
+    }
+    out
+}

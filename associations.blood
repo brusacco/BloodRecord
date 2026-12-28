@@ -1,0 +1,93 @@
+namespace bloodrecord
+
+/// Resolve an optional integer foreign key to a parent, using an explicit key.
+pub fn belongs_to<T: sql.Row>(table: str, primary_key: str, foreign_id: Option<i64>) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    if foreign_id is .Some(id) { find_by_key<T>(table, primary_key, id)? } else { .None }
+}
+
+/// Resolve a required integer foreign key to a parent, failing when the parent row is missing —
+/// the analog of Rails' `belongs_to` presence validation. Use `belongs_to` with `.None` for
+/// `optional: true` associations.
+pub fn belongs_to_required<T: sql.Row>(table: str, primary_key: str, foreign_id: i64) -> T needs { sql.Db } fails { sql.Error } {
+    find_required<T>(table, primary_key, foreign_id)?
+}
+
+/// Build a relation scoped to a parent's integer key.
+pub fn has_many(table: str, foreign_key: str, id: i64) -> Relation {
+    let relation = Relation.new(table)
+    relation.where_int(foreign_key, id)
+    relation
+}
+
+/// Find zero or one child by an integer foreign key.
+pub fn has_one<T: sql.Row>(table: str, foreign_key: str, id: i64) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    related_one<T>(table, foreign_key, id)?
+}
+
+/// Set the foreign key to NULL on every row of `relation` — the analog of Rails'
+/// `dependent: :nullify`, `collection.delete` and `collection.clear` for `has_many` (whose
+/// default strategy nullifies the foreign key). The relation must carry a filter, like the other
+/// bulk writes; no validations or callbacks run.
+pub fn nullify(relation: Relation, foreign_key: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    Relation.update_all(relation, [Assign { column: foreign_key.clone(), value: sql.null() }])?
+}
+
+/// Load related rows using an explicit join table and integer keys.
+pub fn through<T: sql.Row>(table: str, target_key: str, join_table: str, join_target_key: str, join_owner_key: str, owner_id: i64) -> Vec<T> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT target.* FROM ${sql.ident(table)} AS target INNER JOIN ${sql.ident(join_table)} AS link ON target.${sql.ident(target_key)} = link.${sql.ident(join_target_key)} WHERE link.${sql.ident(join_owner_key)} = $owner_id".query_as<T>()?
+}
+
+/// Resolve zero or one target through an explicit join table — the analog of Rails'
+/// `has_one :through`. The join is the same shape as `through`, limited to one row.
+pub fn has_one_through<T: sql.Row>(table: str, target_key: str, join_table: str, join_target_key: str, join_owner_key: str, owner_id: i64) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT target.* FROM ${sql.ident(table)} AS target INNER JOIN ${sql.ident(join_table)} AS link ON target.${sql.ident(target_key)} = link.${sql.ident(join_target_key)} WHERE link.${sql.ident(join_owner_key)} = $owner_id LIMIT 1".query_opt<T>()?
+}
+
+/// Build a relation scoped to a polymorphic owner — the analog of Rails' `has_many` with
+/// `as: :commentable` / `through:` polymorphic joins, where the child table carries a
+/// `<name>_type` and `<name>_id` pair (see `TableBuilder.polymorphic_references`). The relation
+/// supports every `Relation` operator, so association scopes chain naturally.
+pub fn polymorphic_has_many(table: str, type_column: str, id_column: str, type_value: str, owner_id: i64) -> Relation {
+    let relation = Relation.new(table)
+    relation.where_text(type_column, type_value)
+    relation.where_int(id_column, owner_id)
+    relation
+}
+
+/// Resolve zero or one polymorphic child by its `<name>_type` / `<name>_id` pair.
+pub fn polymorphic_has_one<T: sql.Row>(table: str, type_column: str, id_column: str, type_value: str, owner_id: i64) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM ${sql.ident(table)} WHERE ${sql.ident(type_column)} = $type_value AND ${sql.ident(id_column)} = $owner_id LIMIT 1".query_opt<T>()?
+}
+
+/// Eager-load children for many parents with a single batched query — the analog of Rails'
+/// `preload` for `has_many`, and the way to avoid the N+1 query pattern. Returns a map from each
+/// requested parent key to its children. `key_of` extracts the child's foreign-key value. An
+/// empty `parent_ids` performs no query and returns an empty map.
+pub fn preload_has_many<T: sql.Row, K: sql.ToVal + std.Eq + std.Hash + std.Clone>(
+    table: str,
+    foreign_key: str,
+    parent_ids: [K],
+    key_of: |T| -> K from { key_of },
+) -> Map<K, Vec<T>> needs { sql.Db } fails { sql.Error } {
+    sql.load_many(table, foreign_key, parent_ids, key_of)?
+}
+
+/// Delete the rows selected by each `dependent` relation, then the parent record, all inside one
+/// transaction — the analog of Rails' `dependent: :destroy` for `has_many`. These are direct bulk
+/// deletes (no per-child validations or callbacks); each relation must carry a filter. The parent
+/// is marked destroyed only when exactly one parent row is deleted, and any failure rolls the
+/// whole transaction back.
+pub fn destroy_with_dependents<T: Model + DeletableModel>(mut record: Record<T>, dependents: [Relation]) -> i64 needs { sql.Db } fails { sql.Error } {
+    if record.state != .Persisted { fail sql.Error.Usage }
+    let query = DeletableModel.delete_query<T>(record.value)
+    let count = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        for relation in dependents {
+            let _ = tx.exec(Relation.delete_query(relation)?)?
+        }
+        let affected = tx.exec(query)?
+        if affected != 1 { fail sql.Error.Usage }
+        affected
+    })?
+    if count == 1 { record.state = .Destroyed }
+    count
+}

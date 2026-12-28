@@ -1,0 +1,262 @@
+namespace bloodrecord
+
+/// A reusable, parameterized selection. Filters are combined with AND.
+pub struct Relation {
+    priv table: str,
+    priv filters: Vec<sql.Query>,
+    priv ordering: Vec<sql.Query>,
+    priv row_limit: Option<i64>,
+    priv skip: Option<i64>,
+}
+
+pub fn Relation.new(table: str) -> Relation {
+    Relation { table: table.clone(), filters: [], ordering: [], row_limit: .None, skip: .None }
+}
+
+pub fn Relation.where_text(mut relation: Relation, column: str, value: str) {
+    relation.filters.push(sql.eq(sql.ident(column), value))
+}
+
+pub fn Relation.where_int(mut relation: Relation, column: str, value: i64) {
+    relation.filters.push(sql.eq(sql.ident(column), value))
+}
+
+pub fn Relation.order_asc(mut relation: Relation, column: str) {
+    relation.ordering.push(sql.asc(sql.ident(column)))
+}
+
+pub fn Relation.order_desc(mut relation: Relation, column: str) {
+    relation.ordering.push(sql.desc(sql.ident(column)))
+}
+
+/// Negative limits are rejected by the database operation.
+pub fn Relation.limit(mut relation: Relation, maximum: i64) {
+    relation.row_limit = .Some(maximum)
+}
+
+/// Skip the first `count` rows — the analog of Rails' `offset` (Rails also spells it `skip`).
+/// Portable SQL requires a limit next to an offset: `Relation.query`, `Relation.pluck` and the
+/// bulk writes reject a bare offset. Negative counts are rejected by the database operation.
+pub fn Relation.offset(mut relation: Relation, count: i64) {
+    relation.skip = .Some(count)
+}
+
+pub fn Relation.query(relation: Relation) -> sql.Query fails { sql.Error } {
+    let filter = sql.where_all(relation.filters)
+    let ordering = sql.order_by(relation.ordering)
+    if relation.row_limit.is_none() && relation.skip.is_some() {
+        fail sql.Error.Usage
+    }
+    if relation.row_limit is .Some(n) && relation.skip is .Some(m) {
+        if n < 0 { fail sql.Error.Usage }
+        if m < 0 { fail sql.Error.Usage }
+        sql"SELECT * FROM ${sql.ident(relation.table)} $filter $ordering LIMIT $n OFFSET $m"
+    } else if relation.row_limit is .Some(n) {
+        if n < 0 { fail sql.Error.Usage }
+        sql"SELECT * FROM ${sql.ident(relation.table)} $filter $ordering LIMIT $n"
+    } else {
+        sql"SELECT * FROM ${sql.ident(relation.table)} $filter $ordering"
+    }
+}
+
+pub fn Relation.all<T: sql.Row>(relation: Relation) -> Vec<T> needs { sql.Db } fails { sql.Error } {
+    relation.query()?.query_as<T>()?
+}
+
+/// Bulk writes require a filter; ordering and limits are not supported.
+priv fn Relation.write_filter(relation: Relation) -> sql.Query fails { sql.Error } {
+    if relation.filters.is_empty() || !relation.ordering.is_empty() || relation.row_limit.is_some() || relation.skip.is_some() {
+        fail sql.Error.Usage
+    }
+    sql.where_all(relation.filters)
+}
+
+/// Direct bulk delete: no validations, callbacks, or dependent handling.
+pub fn Relation.delete_all(relation: Relation) -> i64 needs { sql.Db } fails { sql.Error } {
+    Relation.delete_query(relation)?.exec()?
+}
+
+/// Build the scoped DELETE query for a relation. Requires a filter and rejects ordering and
+/// limits, like the other bulk writes. Use it with `tx.exec` inside `sql.tx_write` to compose
+/// atomic multi-table deletes (for example, destroying a record together with its dependents).
+pub fn Relation.delete_query(relation: Relation) -> sql.Query fails { sql.Error } {
+    let filter = relation.write_filter()?
+    sql"DELETE FROM ${sql.ident(relation.table)} $filter"
+}
+
+/// Direct bulk text update: no validations or callbacks.
+pub fn Relation.update_all_text(relation: Relation, column: str, value: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    let filter = relation.write_filter()?
+    sql"UPDATE ${sql.ident(relation.table)} SET ${sql.ident(column)} = $value $filter".exec()?
+}
+
+/// One column assignment for a bulk update, with the value bound as a parameter.
+pub struct Assign {
+    pub column: str,
+    pub value: sql.Val,
+}
+
+/// Direct bulk update of several columns at once: no validations or callbacks.
+/// Requires a filter, and rejects ordering and limits like the other bulk writes.
+pub fn Relation.update_all(relation: Relation, assigns: [Assign]) -> i64 needs { sql.Db } fails { sql.Error } {
+    let filter = relation.write_filter()?
+    let parts: Vec<sql.Query> = []
+    for assign in assigns {
+        parts.push(sql.assign(sql.ident(assign.column), assign.value))
+    }
+    sql"UPDATE ${sql.ident(relation.table)} ${sql.set_all(parts)} $filter".exec()?
+}
+
+/// Match rows where a column is NULL.
+pub fn Relation.where_null(mut relation: Relation, column: str) {
+    relation.filters.push(sql.is_null(sql.ident(column)))
+}
+
+/// Match rows where a column is not NULL.
+pub fn Relation.where_not_null(mut relation: Relation, column: str) {
+    relation.filters.push(sql.is_not_null(sql.ident(column)))
+}
+
+/// Match rows where a column is not equal to a value, bound as a parameter.
+pub fn Relation.where_ne<T: sql.ToVal>(mut relation: Relation, column: str, value: T) {
+    relation.filters.push(sql.ne(sql.ident(column), value))
+}
+
+/// Match rows where a column is strictly greater than a value.
+pub fn Relation.where_gt<T: sql.ToVal>(mut relation: Relation, column: str, value: T) {
+    relation.filters.push(sql.gt(sql.ident(column), value))
+}
+
+/// Match rows where a column is greater than or equal to a value.
+pub fn Relation.where_ge<T: sql.ToVal>(mut relation: Relation, column: str, value: T) {
+    relation.filters.push(sql.ge(sql.ident(column), value))
+}
+
+/// Match rows where a column is strictly less than a value.
+pub fn Relation.where_lt<T: sql.ToVal>(mut relation: Relation, column: str, value: T) {
+    relation.filters.push(sql.lt(sql.ident(column), value))
+}
+
+/// Match rows where a column is less than or equal to a value.
+pub fn Relation.where_le<T: sql.ToVal>(mut relation: Relation, column: str, value: T) {
+    relation.filters.push(sql.le(sql.ident(column), value))
+}
+
+/// Match rows where a column falls in the inclusive range `low..high` — the analog of Rails'
+/// `where(age: 20..30)`. Beginless, endless and exclusive ranges have no dedicated helper:
+/// chain `where_gt`/`where_ge`/`where_lt`/`where_le` and add a `where_ne` filter for the edges.
+pub fn Relation.where_between<T: sql.ToVal>(mut relation: Relation, column: str, low: T, high: T) {
+    relation.filters.push(sql.ge(sql.ident(column), low))
+    relation.filters.push(sql.le(sql.ident(column), high))
+}
+
+/// Match rows where a column matches a SQL `LIKE` pattern, bound as a text parameter.
+pub fn Relation.where_like(mut relation: Relation, column: str, pattern: str) {
+    relation.filters.push(sql.like(sql.ident(column), pattern))
+}
+
+/// Match rows whose column is a member of the given list. An empty list matches no rows.
+pub fn Relation.where_in<T: sql.ToVal>(mut relation: Relation, column: str, values: [T]) {
+    relation.filters.push(sql.in_list(sql.ident(column), values))
+}
+
+/// Match rows whose column is not a member of the given list. An empty list matches every row.
+pub fn Relation.where_not_in<T: sql.ToVal>(mut relation: Relation, column: str, values: [T]) {
+    relation.filters.push(sql.not_in_list(sql.ident(column), values))
+}
+
+/// Add an OR group: match rows satisfying any of the given predicate queries. The group is
+/// combined with the other filters (and with previous OR groups) using AND. An empty list adds
+/// nothing. Predicates are built with the `sql` clause helpers, e.g. `sql.eq`/`sql.gt`.
+pub fn Relation.where_any(mut relation: Relation, conditions: [sql.Query]) {
+    if conditions.is_empty() { return }
+    relation.filters.push(sql.or_all(conditions))
+}
+
+/// Build a relation using BloodRecord's table naming convention.
+pub fn Relation.for_model(model: str) -> Relation fails { sql.Error } {
+    Relation.new(table_name(model)?)
+}
+
+/// Count the rows selected by the relation. Ordering does not change a count and is
+/// ignored; a limit or offset counts the selected window through a subquery.
+pub fn Relation.count(relation: Relation) -> i64 needs { sql.Db } fails { sql.Error } {
+    if relation.row_limit.is_none() && relation.skip.is_none() {
+        let filter = sql.where_all(relation.filters)
+        sql"SELECT COUNT(*) FROM ${sql.ident(relation.table)} $filter".scalar<i64>()?
+    } else {
+        let selection = relation.query()?
+        sql"SELECT COUNT(*) FROM ($selection) AS ${sql.ident("bloodrecord_rows")}".scalar<i64>()?
+    }
+}
+
+/// Return whether the relation selects at least one row. Stops at the first match with
+/// `SELECT 1 ... LIMIT 1` instead of counting; ordering is irrelevant to existence. A
+/// limit or offset restricts the window checked, like `count`; a bare offset is rejected.
+pub fn Relation.exists(relation: Relation) -> bool needs { sql.Db } fails { sql.Error } {
+    if relation.row_limit.is_none() && relation.skip.is_some() {
+        fail sql.Error.Usage
+    }
+    let filter = sql.where_all(relation.filters)
+    if relation.row_limit is .Some(n) && relation.skip is .Some(m) {
+        if n < 0 { fail sql.Error.Usage }
+        if m < 0 { fail sql.Error.Usage }
+        sql"SELECT 1 FROM ${sql.ident(relation.table)} $filter LIMIT $n OFFSET $m".scalar_opt<i64>()?.is_some()
+    } else if relation.row_limit is .Some(n) {
+        if n < 0 { fail sql.Error.Usage }
+        sql"SELECT 1 FROM ${sql.ident(relation.table)} $filter LIMIT $n".scalar_opt<i64>()?.is_some()
+    } else {
+        sql"SELECT 1 FROM ${sql.ident(relation.table)} $filter LIMIT 1".scalar_opt<i64>()?.is_some()
+    }
+}
+
+/// Load one column of every selected row as a typed vector — the analog of Rails' `pluck`.
+/// An `ids` list is a pluck of the integer id column. Ordering and limit apply; an offset
+/// requires a limit (see `Relation.offset`).
+pub fn Relation.pluck<T: sql.FromVal>(relation: Relation, column: str) -> Vec<T> needs { sql.Db } fails { sql.Error } {
+    let filter = sql.where_all(relation.filters)
+    let ordering = sql.order_by(relation.ordering)
+    if relation.row_limit.is_none() && relation.skip.is_some() {
+        fail sql.Error.Usage
+    }
+    if relation.row_limit is .Some(n) && relation.skip is .Some(m) {
+        if n < 0 { fail sql.Error.Usage }
+        if m < 0 { fail sql.Error.Usage }
+        sql.column<T>(sql"SELECT ${sql.ident(column)} FROM ${sql.ident(relation.table)} $filter $ordering LIMIT $n OFFSET $m")?
+    } else if relation.row_limit is .Some(n) {
+        if n < 0 { fail sql.Error.Usage }
+        sql.column<T>(sql"SELECT ${sql.ident(column)} FROM ${sql.ident(relation.table)} $filter $ordering LIMIT $n")?
+    } else {
+        sql.column<T>(sql"SELECT ${sql.ident(column)} FROM ${sql.ident(relation.table)} $filter $ordering")?
+    }
+}
+
+/// Render one aggregate over the filtered rows. `operation` is embedded raw as a SQL fragment,
+/// so only the four static literals below ever reach it. Ordering and limits are ignored:
+/// calculations aggregate the whole filtered set.
+priv fn calculate<T: sql.FromVal>(relation: Relation, operation: str, column: str) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    let filter = sql.where_all(relation.filters)
+    sql"SELECT ${sql.unsafe_raw(operation)}(${sql.ident(column)}) FROM ${sql.ident(relation.table)} $filter".scalar_opt<T>()?
+}
+
+/// Sum a numeric column — the analog of Rails' `sum`. Returns `.None` for an empty filtered
+/// set, where Rails returns `0`.
+pub fn Relation.sum<T: sql.FromVal>(relation: Relation, column: str) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    calculate<T>(relation, "SUM", column)?
+}
+
+/// Average a numeric column — the analog of Rails' `average`. Returns `.None` for an empty
+/// filtered set, where Rails returns `0.0`.
+pub fn Relation.average<T: sql.FromVal>(relation: Relation, column: str) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    calculate<T>(relation, "AVG", column)?
+}
+
+/// Smallest value of a column — the analog of Rails' `minimum`. `.None` for an empty set.
+pub fn Relation.minimum<T: sql.FromVal>(relation: Relation, column: str) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    calculate<T>(relation, "MIN", column)?
+}
+
+/// Largest value of a column — the analog of Rails' `maximum`. `.None` for an empty set.
+pub fn Relation.maximum<T: sql.FromVal>(relation: Relation, column: str) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    calculate<T>(relation, "MAX", column)?
+}

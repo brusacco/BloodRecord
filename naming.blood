@@ -1,0 +1,59 @@
+namespace bloodrecord
+
+/// Convert an ASCII model name or dotted namespace into a snake_case identifier.
+/// Rejects other characters instead of silently generating an invalid identifier.
+pub fn model_identifier(name: str) -> str fails { sql.Error } {
+    if name.is_empty() { fail sql.Error.Usage }
+    let out = std.bytes.Bytes.new()
+    let len = name.len()
+    let index: u64 = 0
+    let previous: u8 = 0
+    while index < len {
+        let byte = name.byte(index)
+        if byte == 46 {
+            if index == 0 || index + 1 == len || previous == 46 { fail sql.Error.Usage }
+            out.push_byte(95)
+        } else if byte >= 65 && byte <= 90 {
+            let previous_lower = (previous >= 97 && previous <= 122) || (previous >= 48 && previous <= 57)
+            let previous_upper = previous >= 65 && previous <= 90
+            let next_lower = if index + 1 < len {
+                let next = name.byte(index + 1)
+                next >= 97 && next <= 122
+            } else { false }
+            if index > 0 && (previous_lower || (previous_upper && next_lower)) { out.push_byte(95) }
+            out.push_byte(byte + 32)
+        } else if (byte >= 97 && byte <= 122) || (byte >= 48 && byte <= 57) || byte == 95 {
+            out.push_byte(byte)
+        } else {
+            fail sql.Error.Usage
+        }
+        previous = byte
+        index += 1
+    }
+    let result = out.to_str() ?? ""
+    sql.validate_ident(result)?
+    result
+}
+
+/// Common English table-name inflections. Unlisted irregular names need explicit configuration.
+pub fn table_name(model: str) -> str fails { sql.Error } {
+    let singular = model_identifier(model)?
+    if singular == "person" { return "people" }
+    if singular == "child" { return "children" }
+    if singular == "mouse" { return "mice" }
+    if singular.ends_with("y") && singular.len() > 1 {
+        let penultimate = singular.byte(singular.len() - 2)
+        if penultimate != 97 && penultimate != 101 && penultimate != 105 && penultimate != 111 && penultimate != 117 && penultimate != 95 {
+            let plural = singular[0..singular.len() - 1].clone()
+            plural.push("ies")
+            return plural
+        }
+    }
+    let plural = singular.clone()
+    if singular.ends_with("s") || singular.ends_with("x") || singular.ends_with("z") || singular.ends_with("ch") || singular.ends_with("sh") {
+        plural.push("es")
+    } else {
+        plural.push("s")
+    }
+    plural
+}

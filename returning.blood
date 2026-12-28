@@ -1,0 +1,35 @@
+namespace bloodrecord
+
+/// Models can opt in to queries returning the persisted row, including generated keys.
+pub trait ReturningModel {
+    fn insert_returning(model: Self) -> sql.Query
+    fn update_returning(model: Self) -> sql.Query
+}
+
+/// Validation errors are returned without executing a write. Database errors propagate.
+pub enum ReturningResult { Saved, Invalid(Errors) }
+
+/// Refreshes the record from RETURNING after exactly one row is written.
+/// The model's queries must return the columns required by sql.Row.
+pub fn Record.save_returning<T: Model + ReturningModel + sql.Row>(mut record: Record<T>) -> ReturningResult needs { sql.Db } fails { sql.Error } {
+    let errors = Model.validate<T>(record.value)
+    if !errors.is_empty() { return .Invalid(errors) }
+    let query = match record.state() {
+        .New => ReturningModel.insert_returning<T>(record.value),
+        .Persisted => ReturningModel.update_returning<T>(record.value),
+        .Destroyed => fail sql.Error.Usage,
+    }
+    let transaction = sql.Db.begin(sql.TxMode.Immediate)?
+    let committed = false
+    defer {
+        if !committed { let _ = (try sql.Db.rollback(transaction)).ok() }
+    }
+    let saved = provide { sql.InTx(transaction) } {
+        query.returning_one<T>()?
+    }
+    sql.Db.commit(transaction)?
+    committed = true
+    record.value = move saved
+    record.state = .Persisted
+    .Saved
+}

@@ -1,0 +1,210 @@
+namespace bloodrecord
+
+/// Raised by a lifecycle hook to halt the operation — the analog of Rails' `throw :abort`.
+/// `save_lifecycle` catches it and returns `.Invalid` with the message on the `"base"` field;
+/// `destroy_lifecycle` propagates it so the caller can catch it like a halted destroy.
+pub struct CallbackAbort {
+    pub message: str,
+}
+
+/// Rails-style lifecycle hooks — the analog of `before_validation`, `after_validation`,
+/// `before_save`, `after_save`, `before_create`, `after_create`, `before_update`, `after_update`,
+/// `before_destroy` and `after_destroy`. Every hook has a default no-op body: implement only the
+/// hooks you need.
+///
+/// A hook receives the model as a read view and returns `Option<Self>`: `.None` means "unchanged"
+/// (the orchestrator keeps threading the original), `.Some(copy)` replaces the model — the
+/// orchestrator threads the returned copy into the write and adopts the final value back into the
+/// record. Implementations construct a new struct from the view's fields, the same pattern as
+/// `TimestampedModel`. To halt an operation from a `before_*` hook, `fail CallbackAbort { message }`;
+/// the `after_*` hooks cannot abort — by then the write (or delete) has already happened.
+///
+/// Hooks are pure functions of the model (Blood traits cannot declare `needs`): they cannot
+/// touch the database. This mirrors Rails' guidance to avoid side effects inside callbacks; for
+/// SQL statements around the write use `SqlCallbacks`, which run inside the write transaction.
+/// Conditional callbacks (`:if`/`:unless`) are plain `if` statements inside the hook body.
+pub trait LifecycleModel {
+    fn before_validation(model: Self) -> Option<Self> fails { CallbackAbort } { .None }
+    fn after_validation(model: Self, move errors: Errors) -> Errors { errors }
+    fn before_save(model: Self) -> Option<Self> fails { CallbackAbort } { .None }
+    fn after_save(model: Self) -> Option<Self> { .None }
+    fn before_create(model: Self) -> Option<Self> fails { CallbackAbort } { .None }
+    fn after_create(model: Self) -> Option<Self> { .None }
+    fn before_update(model: Self) -> Option<Self> fails { CallbackAbort } { .None }
+    fn after_update(model: Self) -> Option<Self> { .None }
+    fn before_destroy(model: Self) -> Option<Self> fails { CallbackAbort } { .None }
+    fn after_destroy(model: Self) -> Option<Self> { .None }
+}
+
+/// The outcome of a lifecycle save: the write result plus the final model after all hooks ran.
+/// `model` is `.None` only when a hook aborted before any value could be threaded; in that case
+/// the record wrapper keeps its original value untouched.
+pub struct LifecycleSave<T> {
+    pub result: SaveResult,
+    pub model: Option<T>,
+}
+
+/// Validate and write with the full Rails callback order: `before_validation`, validate,
+/// `after_validation`, `before_save`, then `before_create`/insert/`after_create` or
+/// `before_update`/update/`after_update`, then `after_save`. Validation failures return
+/// `.Invalid` without writing; a `CallbackAbort` from a before hook becomes `.Invalid` with the
+/// message on the `"base"` field. The model must be cloneable (every Blood struct satisfies this
+/// field-wise) so a no-op `before_validation` can keep the caller's value alive.
+pub fn save_lifecycle<T: Model + LifecycleModel + std.Clone>(model: T, state: PersistenceState) -> LifecycleSave<T> needs { sql.Db } fails { sql.Error } {
+    try {
+        let prepared = match LifecycleModel.before_validation(model)? {
+            .Some(value) => value,
+            .None => model.clone(),
+        }
+        let errors = Model.validate<T>(prepared)
+        let errors = LifecycleModel.after_validation<T>(prepared, move errors)
+        if !errors.is_empty() {
+            LifecycleSave { result: .Invalid(errors), model: .Some(prepared) }
+        } else {
+            let candidate = match LifecycleModel.before_save(prepared)? {
+                .Some(value) => value,
+                .None => prepared,
+            }
+            let (affected, hooked) = match state {
+                .New => {
+                    let fresh = match LifecycleModel.before_create(candidate)? {
+                        .Some(value) => value,
+                        .None => candidate,
+                    }
+                    let count = Model.insert_query<T>(fresh).exec()?
+                    match LifecycleModel.after_create(fresh) {
+                        .Some(value) => (count, value),
+                        .None => (count, fresh),
+                    }
+                },
+                .Persisted => {
+                    let updated = match LifecycleModel.before_update(candidate)? {
+                        .Some(value) => value,
+                        .None => candidate,
+                    }
+                    let count = Model.update_query<T>(updated).exec()?
+                    match LifecycleModel.after_update(updated) {
+                        .Some(value) => (count, value),
+                        .None => (count, updated),
+                    }
+                },
+                .Destroyed => fail sql.Error.Usage,
+            }
+            let final_model = match LifecycleModel.after_save(hooked) {
+                .Some(value) => value,
+                .None => hooked,
+            }
+            LifecycleSave { result: .Saved(affected), model: .Some(final_model) }
+        }
+    } catch {
+        CallbackAbort { message } => {
+            let errors = Errors.new()
+            errors.add("base", message)
+            LifecycleSave { result: .Invalid(errors), model: .None }
+        },
+        _ => ?
+    }
+}
+
+/// Save a wrapped record with lifecycle hooks, adopting the final model and advancing state on
+/// a successful single-row write. The record's value is only borrowed, so an aborted or invalid
+/// save leaves it untouched and the record stays usable.
+pub fn Record.save_lifecycle<T: Model + LifecycleModel + std.Clone>(mut record: Record<T>) -> SaveResult needs { sql.Db } fails { sql.Error } {
+    let outcome = save_lifecycle(record.value, record.state())?
+    if outcome.model is .Some(value) { record.value = value }
+    if outcome.result is .Saved(count) {
+        if count == 1 { record.state = .Persisted }
+    }
+    outcome.result
+}
+
+/// Delete with the Rails destroy order: `before_destroy`, delete, `after_destroy`. A
+/// `CallbackAbort` from `before_destroy` prevents the delete and propagates to the caller;
+/// `after_destroy` runs after the delete commits, cannot abort, and its returned copy is not
+/// threaded anywhere — use `before_destroy` to halt conditionally. Propagates `CallbackAbort`;
+/// catch it to mirror a halted `destroy`.
+pub fn destroy_lifecycle<T: Model + DeletableModel + LifecycleModel + std.Clone>(model: T) -> i64 needs { sql.Db } fails { CallbackAbort, sql.Error } {
+    let candidate = match LifecycleModel.before_destroy(model)? {
+        .Some(value) => value,
+        .None => model.clone(),
+    }
+    let query = DeletableModel.delete_query(candidate)
+    let affected = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        let count = tx.exec(query)?
+        if count != 1 { fail sql.Error.Usage }
+        count
+    })?
+    let _ = LifecycleModel.after_destroy(candidate)
+    affected
+}
+
+/// Destroy a wrapped record with lifecycle hooks. The record's value is only borrowed, so a
+/// halted destroy (`CallbackAbort`) leaves it intact and still `Persisted`; catch the error to
+/// mirror Rails' `throw :abort` halting `destroy`.
+pub fn Record.destroy_lifecycle<T: Model + DeletableModel + LifecycleModel + std.Clone>(mut record: Record<T>) -> i64 needs { sql.Db } fails { CallbackAbort, sql.Error } {
+    if record.state() != .Persisted { fail sql.Error.Usage }
+    let count = destroy_lifecycle(record.value)?
+    record.state = .Destroyed
+    count
+}
+
+/// Optional database-only lifecycle hooks, returned as ordered SQL queries.
+pub trait SqlCallbacks {
+    fn before_save(model: Self) -> Vec<sql.Query>
+    fn after_save(model: Self) -> Vec<sql.Query>
+}
+
+/// Validate, then execute callbacks and the write in one transaction.
+/// These hooks carry SQL side effects around the write; for the Rails model lifecycle (hooks
+/// that modify the model, validation and abort semantics) use `LifecycleModel` instead.
+pub fn save_with_callbacks<T: Model + SqlCallbacks>(model: T, state: PersistenceState) -> SaveResult needs { sql.Db } fails { sql.Error } {
+    let errors = Model.validate<T>(model)
+    if !errors.is_empty() { return .Invalid(errors) }
+    let before = SqlCallbacks.before_save<T>(model)
+    let after = SqlCallbacks.after_save<T>(model)
+    let write = match state {
+        .New => Model.insert_query<T>(model),
+        .Persisted => Model.update_query<T>(model),
+        .Destroyed => fail sql.Error.Usage,
+    }
+    let affected = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        for query in before { let _ = tx.exec(query)? }
+        let count = tx.exec(write)?
+        if count != 1 { fail sql.Error.Usage }
+        for query in after { let _ = tx.exec(query)? }
+        count
+    })?
+    .Saved(affected)
+}
+
+/// Save a wrapped record with SQL callbacks and update its state on success.
+pub fn Record.save_with_callbacks<T: Model + SqlCallbacks>(mut record: Record<T>) -> SaveResult needs { sql.Db } fails { sql.Error } {
+    let result = save_with_callbacks(record.value, record.state())?
+    if result is .Saved(n) {
+        if n == 1 { record.state = .Persisted }
+    }
+    result
+}
+
+/// Database-only destroy hooks, run in order with the delete inside one transaction.
+pub trait SqlDestroyCallbacks {
+    fn before_destroy(model: Self) -> Vec<sql.Query>
+    fn after_destroy(model: Self) -> Vec<sql.Query>
+}
+
+/// Delete a persisted record atomically with its SQL destroy hooks.
+pub fn Record.destroy<T: Model + DeletableModel + SqlDestroyCallbacks>(mut record: Record<T>) -> i64 needs { sql.Db } fails { sql.Error } {
+    if record.state() != .Persisted { fail sql.Error.Usage }
+    let before = SqlDestroyCallbacks.before_destroy<T>(record.value)
+    let after = SqlDestroyCallbacks.after_destroy<T>(record.value)
+    let query = DeletableModel.delete_query<T>(record.value)
+    let count = sql.tx_write(|mut tx: sql.Tx| -> i64 {
+        for hook in before { let _ = tx.exec(hook)? }
+        let affected = tx.exec(query)?
+        if affected != 1 { fail sql.Error.Usage }
+        for hook in after { let _ = tx.exec(hook)? }
+        affected
+    })?
+    record.state = .Destroyed
+    count
+}

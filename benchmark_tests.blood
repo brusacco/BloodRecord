@@ -1,0 +1,214 @@
+namespace bloodrecord
+
+@derive(sql.Row)
+priv struct BenchOrder {
+    priv id: i64,
+    priv customer_id: i64,
+    priv product_id: i64,
+    priv quantity: i64,
+}
+
+impl Model for BenchOrder {
+    fn validate(order: BenchOrder) -> Errors {
+        let errors = Errors.new()
+        errors.in_range("quantity", order.quantity, 1, 100)
+        errors
+    }
+    fn insert_query(order: BenchOrder) -> sql.Query {
+        sql"INSERT INTO orders(id, customer_id, product_id, quantity) VALUES(${order.id}, ${order.customer_id}, ${order.product_id}, ${order.quantity})"
+    }
+    fn update_query(order: BenchOrder) -> sql.Query {
+        sql"UPDATE orders SET quantity = ${order.quantity} WHERE id = ${order.id}"
+    }
+}
+
+/// Only runs when explicitly supplied a new database path.
+@tag("benchmark")
+@timeout(ms: 600000)
+test "file-backed order workload benchmark" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("BLOODRECORD_BENCH_DB") is .Some(path) {
+            assert !std.sys.Fs.exists(path)?
+            let orders: i64 = std.num.parse_i64(std.sys.Env.var("BLOODRECORD_BENCH_ORDERS") ?? "20000")?
+            assert orders > 0
+            provide { sql.sqlite.Open(path, .{}) } {
+                let started = std.sys.Clock.now()
+                sql.exec_script("CREATE TABLE customers(id INTEGER PRIMARY KEY, name TEXT NOT NULL); CREATE TABLE products(id INTEGER PRIMARY KEY, name TEXT NOT NULL, price_cents INTEGER NOT NULL); CREATE TABLE orders(id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL REFERENCES customers(id), product_id INTEGER NOT NULL REFERENCES products(id), quantity INTEGER NOT NULL); CREATE INDEX idx_orders_customer ON orders(customer_id)")?
+                sql.tx_write(|mut tx: sql.Tx| -> () {
+                    for n in 1..=1000 {
+                        let id = n.to_i64()
+                        let _ = tx.exec(sql"INSERT INTO customers(id, name) VALUES($id, ${"customer"})")?
+                    }
+                    for n in 1..=100 {
+                        let id = n.to_i64()
+                        let price: i64 = id * 100
+                        let _ = tx.exec(sql"INSERT INTO products(id, name, price_cents) VALUES($id, ${"product"}, $price)")?
+                    }
+                })?
+                let seed_done = std.sys.Clock.now()
+                let tx_id = sql.Db.begin(.Immediate)?
+                let committed = false
+                defer { if !committed { let _ = (try sql.Db.rollback(tx_id)).ok() } }
+                provide { sql.InTx(tx_id) } {
+                    let i: i64 = 1
+                    while i <= orders {
+                        let order = BenchOrder { id: i, customer_id: ((i - 1) % 1000) + 1, product_id: ((i - 1) % 100) + 1, quantity: (i % 5) + 1 }
+                        let saved = save(order, .New)?
+                        assert saved is .Saved(1)
+                        i += 1
+                    }
+                }
+                sql.Db.commit(tx_id)?
+                committed = true
+                let insert_done = std.sys.Clock.now()
+                let i: i64 = 1
+                while i <= 1000 {
+                    let customer = has_many("orders", "customer_id", i)
+                    let _ = customer.count()?
+                    i += 1
+                }
+                let query_done = std.sys.Clock.now()
+                assert count("customers")? == 1000
+                assert count("products")? == 100
+                assert count("orders")? == orders
+                std.sys.Stdio.eprintln("orders=$orders seed_ns=${seed_done - started} insert_ns=${insert_done - seed_done} queries_ns=${query_done - insert_done}")
+            }
+        } else {
+            assert std.sys.Env.var("BLOODRECORD_BENCH_DB").is_none()
+        }
+    }
+}
+
+@tag("benchmark")
+@timeout(ms: 600000)
+test "compare count queries on existing workload database" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("BLOODRECORD_READ_DB") is .Some(path) {
+            assert std.sys.Fs.exists(path)?
+            provide { sql.sqlite.Open(path, .{}) } {
+                let start = std.sys.Clock.now()
+                let n: i64 = 1
+                let sum_direct: i64 = 0
+                while n <= 1000 {
+                    sum_direct += sql"SELECT COUNT(*) FROM orders WHERE customer_id = $n".scalar<i64>()?
+                    n += 1
+                }
+                let direct_end = std.sys.Clock.now()
+                n = 1
+                let sum_relation: i64 = 0
+                while n <= 1000 {
+                    sum_relation += has_many("orders", "customer_id", n).count()?
+                    n += 1
+                }
+                let relation_end = std.sys.Clock.now()
+                n = 1
+                let sum_legacy: i64 = 0
+                while n <= 1000 {
+                    sum_legacy += sql"SELECT COUNT(*) FROM (SELECT * FROM orders WHERE customer_id = $n) AS bloodrecord_rows".scalar<i64>()?
+                    n += 1
+                }
+                let legacy_end = std.sys.Clock.now()
+                assert sum_direct == sum_relation
+                assert sum_direct == sum_legacy
+                assert sum_direct == count("orders")?
+                std.sys.Stdio.eprintln("count_rows=$sum_direct direct_ns=${direct_end - start} relation_ns=${relation_end - direct_end} legacy_ns=${legacy_end - relation_end}")
+            }
+        } else {
+            assert std.sys.Env.var("BLOODRECORD_READ_DB").is_none()
+        }
+    }
+}
+
+/// Profiling tool for the COUNT hot path, gated on BLOODRECORD_READ_DB pointing at an existing
+/// 1M-order workload database. Run with `--release` and `--show-output`.
+///
+/// It separates the fixed per-query overhead (floor: `SELECT 1`), the primary-key point lookup
+/// cost (point: one row), the secondary-index range-scan cost (scan over ~1000 entries, with and
+/// without `sql.ident` quoting, and with the prepared-statement cache on vs off). Measured on
+/// macOS arm64, Blood 0.0.25 release: the range scan dominates (~0.7-0.9 ms per 1000-entry count
+/// vs ~0.02 ms for a point lookup and ~0.006 ms for `SELECT 1`). Quoted identifiers and the
+/// statement cache are within run-to-run noise, so the gap versus SQLite C (~0.12 ms per count)
+/// is bsqlite's pure-Blood index-scan throughput, not query construction. Re-run after any bsqlite
+/// scan-path change to measure the effect.
+@tag("benchmark")
+@timeout(ms: 600000)
+test "decompose count query costs on existing workload database" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("BLOODRECORD_READ_DB") is .Some(path) {
+            assert std.sys.Fs.exists(path)?
+            provide { sql.sqlite.Open(path, .{}) } {
+                let rounds: i64 = 1000
+                // Each customer owns exactly 1000 orders; id is the integer primary key.
+                assert sql"SELECT COUNT(*) FROM orders WHERE customer_id = 1".scalar<i64>()? == 1000
+                // Warmup: exercise the workload so the page cache and codegen are stable.
+                let w: i64 = 1
+                while w <= rounds {
+                    let _ = sql"SELECT COUNT(*) FROM orders WHERE customer_id = $w".scalar<i64>()?
+                    w += 1
+                }
+                // Floor: SELECT 1, static shape, auto-cached. Per-query fixed overhead.
+                let floor_start = std.sys.Clock.now()
+                let n: i64 = 1
+                let sink_floor: i64 = 0
+                while n <= rounds {
+                    sink_floor += sql"SELECT 1".scalar<i64>()?
+                    n += 1
+                }
+                let floor_end = std.sys.Clock.now()
+                // Point: primary-key lookup counting exactly one row (no index-range scan).
+                let point_start = std.sys.Clock.now()
+                n = 1
+                let sink_point: i64 = 0
+                while n <= rounds {
+                    sink_point += sql"SELECT COUNT(*) FROM orders WHERE id = $n".with_prepare(sql.PrepareMode.Never).scalar<i64>()?
+                    n += 1
+                }
+                let point_end = std.sys.Clock.now()
+                // Scan bare: index-range scan over ~1000 entries, plain identifiers, uncached.
+                let scan1_start = std.sys.Clock.now()
+                n = 1
+                let sink_scan1: i64 = 0
+                while n <= rounds {
+                    sink_scan1 += sql"SELECT COUNT(*) FROM orders WHERE customer_id = $n".with_prepare(sql.PrepareMode.Never).scalar<i64>()?
+                    n += 1
+                }
+                let scan1_end = std.sys.Clock.now()
+                // Scan quoted: same scan using sql.ident (quoted identifiers), uncached.
+                let scanq_start = std.sys.Clock.now()
+                n = 1
+                let sink_scanq: i64 = 0
+                while n <= rounds {
+                    sink_scanq += sql"SELECT COUNT(*) FROM ${sql.ident("orders")} WHERE ${sql.ident("customer_id")} = $n".with_prepare(sql.PrepareMode.Never).scalar<i64>()?
+                    n += 1
+                }
+                let scanq_end = std.sys.Clock.now()
+                // Scan cached: identical query tagged PrepareMode.Always (prepared once, reused).
+                let cach_start = std.sys.Clock.now()
+                n = 1
+                let sink_cach: i64 = 0
+                while n <= rounds {
+                    sink_cach += sql"SELECT COUNT(*) FROM orders WHERE customer_id = $n".with_prepare(sql.PrepareMode.Always).scalar<i64>()?
+                    n += 1
+                }
+                let cach_end = std.sys.Clock.now()
+                // Scan bare again after the cached block to bracket measurement drift.
+                let scan2_start = std.sys.Clock.now()
+                n = 1
+                let sink_scan2: i64 = 0
+                while n <= rounds {
+                    sink_scan2 += sql"SELECT COUNT(*) FROM orders WHERE customer_id = $n".with_prepare(sql.PrepareMode.Never).scalar<i64>()?
+                    n += 1
+                }
+                let scan2_end = std.sys.Clock.now()
+                assert sink_floor == rounds
+                assert sink_point == rounds
+                assert sink_scan1 == sink_scanq
+                assert sink_scanq == sink_cach
+                assert sink_cach == sink_scan2
+                std.sys.Stdio.eprintln("floor_ns=${floor_end - floor_start} point_ns=${point_end - point_start} scan_bare1_ns=${scan1_end - scan1_start} scan_quoted_ns=${scanq_end - scanq_start} scan_cached_ns=${cach_end - cach_start} scan_bare2_ns=${scan2_end - scan2_start}")
+            }
+        } else {
+            assert std.sys.Env.var("BLOODRECORD_READ_DB").is_none()
+        }
+    }
+}

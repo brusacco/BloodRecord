@@ -1,0 +1,143 @@
+namespace bloodrecord
+
+/// A model supplies validation and write queries. Implementations must bind
+/// values and scope update queries to the intended record.
+pub trait Model {
+    fn validate(model: Self) -> Errors
+    fn insert_query(model: Self) -> sql.Query
+    fn update_query(model: Self) -> sql.Query
+}
+
+/// The caller chooses whether this is a new or an existing record.
+@derive(Copy, Eq, Show)
+pub enum PersistenceState { New, Persisted, Destroyed }
+
+/// Validation errors are distinct from database failures, which propagate.
+pub enum SaveResult { Saved(i64), Invalid(Errors) }
+
+/// Validate before writing. An invalid model never invokes its database write.
+pub fn save<T: Model>(model: T, state: PersistenceState) -> SaveResult needs { sql.Db } fails { sql.Error } {
+    let errors = T.validate(model)
+    if !errors.is_empty() { return .Invalid(errors) }
+    let affected = match state {
+        .New => T.insert_query(model).exec()?,
+        .Persisted => T.update_query(model).exec()?,
+        .Destroyed => fail sql.Error.Usage,
+    }
+    .Saved(affected)
+}
+
+/// Holds an explicitly constructed model and tracks successful persistence.
+pub struct Record<T: Model> {
+    pub value: T,
+    priv state: PersistenceState,
+}
+
+pub fn Record.new<T: Model>(move value: T) -> Record<T> {
+    Record { value: move value, state: .New }
+}
+
+pub fn Record.persisted<T: Model>(move value: T) -> Record<T> {
+    Record { value: move value, state: .Persisted }
+}
+
+pub fn Record.state<T: Model>(record: Record<T>) -> PersistenceState { record.state }
+
+/// Updates state only when exactly one row was written.
+pub fn Record.save<T: Model>(mut record: Record<T>) -> SaveResult needs { sql.Db } fails { sql.Error } {
+    let result = save(record.value, record.state)?
+    if result is .Saved(n) {
+        if n == 1 { record.state = .Persisted }
+    }
+    result
+}
+
+/// Write without running validations — the analog of Rails' `save(validate: false)`. State
+/// advances exactly like `Record.save`. Use with caution.
+pub fn Record.save_unchecked<T: Model>(mut record: Record<T>) -> SaveResult needs { sql.Db } fails { sql.Error } {
+    let affected = match record.state() {
+        .New => Model.insert_query<T>(record.value).exec()?,
+        .Persisted => Model.update_query<T>(record.value).exec()?,
+        .Destroyed => fail sql.Error.Usage,
+    }
+    if affected == 1 { record.state = .Persisted }
+    .Saved(affected)
+}
+
+/// Explicit delete query for a model. The query must target one unique row.
+pub trait DeletableModel {
+    fn delete_query(model: Self) -> sql.Query
+}
+
+/// Delete a persisted record without callbacks; mark it destroyed only for one row.
+pub fn Record.delete<T: Model + DeletableModel>(mut record: Record<T>) -> i64 needs { sql.Db } fails { sql.Error } {
+    if record.state != .Persisted { fail sql.Error.Usage }
+    let count = DeletableModel.delete_query<T>(record.value).exec()?
+    if count == 1 { record.state = .Destroyed }
+    count
+}
+
+/// Save, failing with `InvalidRecord` when the model is invalid — the analog of Rails' `save!`.
+/// Returns the number of rows written on success. Catch `InvalidRecord { errors }` to inspect.
+pub fn Record.save_bang<T: Model>(mut record: Record<T>) -> i64 needs { sql.Db } fails { InvalidRecord, sql.Error } {
+    let result = record.save()?
+    match result {
+        .Saved(n) => n,
+        .Invalid(errors) => fail InvalidRecord { errors },
+    }
+}
+
+/// Failure raised by `save_bang` when the model is invalid.
+pub struct InvalidRecord {
+    pub errors: Errors,
+}
+
+/// A uniqueness rule checked against the database before writing. `exclude_id` lets an update
+/// ignore its own row; pass `.None` when inserting a new record.
+pub struct UniqueRule {
+    pub column: str,
+    pub value: sql.Val,
+    pub exclude_id: Option<i64>,
+    pub scopes: Vec<UniqueScope>,
+}
+
+/// One scope condition narrowing a uniqueness check to rows matching a column/value pair
+/// (Rails' `uniqueness: { scope: }`). Multiple scopes are combined with AND.
+pub struct UniqueScope {
+    pub column: str,
+    pub value: sql.Val,
+}
+
+/// Check uniqueness rules against the database, adding one error per violated rule. Blood traits
+/// are pure, so uniqueness cannot live in `Model.validate`; this is the database-aware check.
+/// The column name is validated by `sql.ident`; the value is always bound as a parameter.
+pub fn validate_unique(table: str, rules: [UniqueRule], mut errors: Errors) needs { sql.Db } fails { sql.Error } {
+    for rule in rules {
+        let conditions: Vec<sql.Query> = []
+        conditions.push(sql.eq(sql.ident(rule.column), rule.value))
+        for scope in rule.scopes {
+            conditions.push(sql.eq(sql.ident(scope.column), scope.value))
+        }
+        if rule.exclude_id is .Some(id) {
+            conditions.push(sql.ne(sql.ident("id"), id))
+        }
+        let predicate = sql.where_all(conditions)
+        let taken: i64 = sql"SELECT COUNT(*) FROM ${sql.ident(table)} $predicate".scalar<i64>()?
+        if taken > 0 { errors.add(rule.column, "has already been taken") }
+    }
+}
+
+/// Validate, check uniqueness rules against the database, then write. The table name is passed
+/// explicitly because the `Model` trait does not expose it. Returns `Invalid` with all errors
+/// (model validation plus uniqueness) when anything fails, without executing a write.
+pub fn save_unique<T: Model>(model: T, state: PersistenceState, table: str, rules: [UniqueRule]) -> SaveResult needs { sql.Db } fails { sql.Error } {
+    let errors = T.validate(model)
+    validate_unique(table, rules, mut errors)?
+    if !errors.is_empty() { return .Invalid(errors) }
+    let affected = match state {
+        .New => T.insert_query(model).exec()?,
+        .Persisted => T.update_query(model).exec()?,
+        .Destroyed => fail sql.Error.Usage,
+    }
+    .Saved(affected)
+}
