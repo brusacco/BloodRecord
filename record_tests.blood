@@ -582,12 +582,57 @@ test "returning saves generated keys and refreshes existing records" {
 }
 
 test "derived schemas run on sqlite and render for postgres" {
-    assert create_table_sql<User>(.Sqlite).contains("users")
-    assert create_table_sql<User>(.Postgres).contains("users")
+    assert create_model_table_sql<User>(.Sqlite).contains("users")
+    assert create_model_table_sql<User>(.Postgres).contains("users")
     provide { std.sys.Clock.Live, sql.sqlite.Memory } {
-        create_table<User>()?
+        create_model_table<User>()?
         let _ = User.insert(User { id: 1, email: "ada@example.com" })?
         assert count("users")? == 1
+    }
+}
+
+test "block DSL renders create table DDL with nullability" {
+    let ddl = create_table_sql("articles", |t| {
+        t.id()
+        t.string("title", false)
+        t.text("body", false)
+        t.boolean("published", false)
+        t.string("summary")
+    }, .Sqlite)?
+    assert ddl.contains("CREATE TABLE")
+    assert ddl.contains("\"articles\"")
+    assert ddl.contains("\"title\" TEXT NOT NULL")
+    assert ddl.contains("\"body\" TEXT NOT NULL")
+    assert ddl.contains("\"published\" BOOLEAN NOT NULL")
+    assert ddl.contains("\"summary\" TEXT")
+    let pg = create_table_sql("articles", |t| {
+        t.id()
+        t.string("title", false)
+    }, .Postgres)?
+    assert pg.contains("CREATE TABLE")
+    assert pg.contains("\"articles\"")
+}
+
+test "block DSL creates tables and enforces NOT NULL" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        create_table("articles", |t| {
+            t.id()
+            t.string("title", false)
+            t.text("body", false)
+            t.boolean("published", false)
+        })?
+        create_table("comments", |t| {
+            t.id()
+            t.references("article", "articles", false)
+            t.text("body", false)
+        })?
+        let _ = sql.exec_script("INSERT INTO articles(id, title, body, published) VALUES(1, 'hello', 'world', 1)")?
+        let _ = sql.exec_script("INSERT INTO comments(id, article_id, body) VALUES(1, 1, 'nice')")?
+        assert count("articles")? == 1
+        let bad = try sql.exec_script("INSERT INTO articles(id, title, body, published) VALUES(2, NULL, 'x', 1)")
+        assert bad is .Err(_)
+        let orphan = try sql.exec_script("INSERT INTO comments(id, article_id, body) VALUES(2, 99, 'x')")
+        assert orphan is .Err(_)
     }
 }
 
@@ -1021,6 +1066,25 @@ test "reversible migrations roll back and re-apply" {
         let applied = applied_versions()?
         assert applied.len() == 2
         assert sql"SELECT status FROM widgets WHERE id = $row_id".scalar<str>()? == "draft"
+    }
+}
+
+test "migrations build up and down from the table DSL" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        let up = create_table_sql("widgets", |t| {
+            t.id()
+            t.string("name", false)
+            t.timestamps()
+        }, .Sqlite)?
+        let down: Vec<str> = [drop_table_sql("widgets", .Sqlite)?]
+        let migrations: Vec<ReversibleMigration> = [
+            ReversibleMigration { version: 1, name: "create_widgets", up: up, down: down },
+        ]
+        assert migrate_reversible(migrations)? == 1
+        let _ = sql"INSERT INTO widgets(id, name) VALUES(1, 'gear')".exec()?
+        assert sql"SELECT name FROM widgets WHERE id = 1".scalar<str>()? == "gear"
+        assert rollback_last(migrations)? == 1
+        assert sql"SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'widgets'".scalar<i64>()? == 0
     }
 }
 

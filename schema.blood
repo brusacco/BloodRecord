@@ -1,12 +1,13 @@
 namespace bloodrecord
 
 /// Render a model's derived table DDL for an explicit SQL dialect.
-pub fn create_table_sql<T: sql.Table>(dialect: sql.Dialect) -> str {
+pub fn create_model_table_sql<T: sql.Table>(dialect: sql.Dialect) -> str {
     T.create_table_sql(dialect)
 }
 
-/// Create a table using the active database dialect; this does not record a migration.
-pub fn create_table<T: sql.Table>() needs { sql.Db } fails { sql.Error } {
+/// Create a table from a model's `@sql.Table` annotation using the active database dialect; this
+/// does not record a migration.
+pub fn create_model_table<T: sql.Table>() needs { sql.Db } fails { sql.Error } {
     let schema = T.create_table_sql(sql.Db.dialect())
     sql.exec_script(schema)?
 }
@@ -29,34 +30,34 @@ pub fn TableBuilder.id(mut b: TableBuilder) {
     b.columns.push(sql.ColumnDef { name: "id", sql_type: "INTEGER", nullable: false, primary_key: true, unique: false, default_expr: .None })
 }
 
-/// Add a nullable TEXT column.
-pub fn TableBuilder.string(mut b: TableBuilder, name: str) {
-    b.columns.push(sql.ColumnDef { name: name.clone(), sql_type: "TEXT", nullable: true, primary_key: false, unique: false, default_expr: .None })
+/// Add a TEXT column, nullable by default; pass `false` for `NOT NULL`.
+pub fn TableBuilder.string(mut b: TableBuilder, name: str, nullable: bool = true) {
+    b.columns.push(sql.ColumnDef { name: name.clone(), sql_type: "TEXT", nullable: nullable, primary_key: false, unique: false, default_expr: .None })
 }
 
-/// Add a nullable TEXT column; an alias of `string`.
-pub fn TableBuilder.text(mut b: TableBuilder, name: str) {
-    TableBuilder.string(mut b, name)
+/// Add a TEXT column, nullable by default; an alias of `string`.
+pub fn TableBuilder.text(mut b: TableBuilder, name: str, nullable: bool = true) {
+    TableBuilder.string(mut b, name, nullable)
 }
 
-/// Add a nullable INTEGER column.
-pub fn TableBuilder.integer(mut b: TableBuilder, name: str) {
-    b.columns.push(sql.ColumnDef { name: name.clone(), sql_type: "INTEGER", nullable: true, primary_key: false, unique: false, default_expr: .None })
+/// Add an INTEGER column, nullable by default; pass `false` for `NOT NULL`.
+pub fn TableBuilder.integer(mut b: TableBuilder, name: str, nullable: bool = true) {
+    b.columns.push(sql.ColumnDef { name: name.clone(), sql_type: "INTEGER", nullable: nullable, primary_key: false, unique: false, default_expr: .None })
 }
 
-/// Add a nullable BIGINT column.
-pub fn TableBuilder.bigint(mut b: TableBuilder, name: str) {
-    b.columns.push(sql.ColumnDef { name: name.clone(), sql_type: "BIGINT", nullable: true, primary_key: false, unique: false, default_expr: .None })
+/// Add a BIGINT column, nullable by default; pass `false` for `NOT NULL`.
+pub fn TableBuilder.bigint(mut b: TableBuilder, name: str, nullable: bool = true) {
+    b.columns.push(sql.ColumnDef { name: name.clone(), sql_type: "BIGINT", nullable: nullable, primary_key: false, unique: false, default_expr: .None })
 }
 
-/// Add a nullable REAL column.
-pub fn TableBuilder.real(mut b: TableBuilder, name: str) {
-    b.columns.push(sql.ColumnDef { name: name.clone(), sql_type: "REAL", nullable: true, primary_key: false, unique: false, default_expr: .None })
+/// Add a REAL column, nullable by default; pass `false` for `NOT NULL`.
+pub fn TableBuilder.real(mut b: TableBuilder, name: str, nullable: bool = true) {
+    b.columns.push(sql.ColumnDef { name: name.clone(), sql_type: "REAL", nullable: nullable, primary_key: false, unique: false, default_expr: .None })
 }
 
-/// Add a nullable BOOLEAN column.
-pub fn TableBuilder.boolean(mut b: TableBuilder, name: str) {
-    b.columns.push(sql.ColumnDef { name: name.clone(), sql_type: "BOOLEAN", nullable: true, primary_key: false, unique: false, default_expr: .None })
+/// Add a BOOLEAN column, nullable by default; pass `false` for `NOT NULL`.
+pub fn TableBuilder.boolean(mut b: TableBuilder, name: str, nullable: bool = true) {
+    b.columns.push(sql.ColumnDef { name: name.clone(), sql_type: "BOOLEAN", nullable: nullable, primary_key: false, unique: false, default_expr: .None })
 }
 
 /// Add a column with explicit nullability, uniqueness, and default. `sql_type` is a canonical
@@ -81,17 +82,18 @@ pub fn TableBuilder.primary_key(mut b: TableBuilder, cols: [str]) {
     }
 }
 
-/// Add a belongs-to reference column: `<name>_id INTEGER REFERENCES <ref_table>(id)`.
-/// `ref_table` is a trusted identifier fragment emitted verbatim (like `default_expr`), so pass
-/// only ASCII names you control. In SQLite a foreign key must be declared at table creation;
-/// `add_reference` on an existing table adds only the column and an index.
-pub fn TableBuilder.references(mut b: TableBuilder, name: str, ref_table: str) {
+/// Add a belongs-to reference column: `<name>_id INTEGER REFERENCES <ref_table>(id)`, nullable by
+/// default; pass `false` for `NOT NULL`. `ref_table` is a trusted identifier fragment emitted
+/// verbatim (like `default_expr`), so pass only ASCII names you control. In SQLite a foreign key
+/// must be declared at table creation; `add_reference` on an existing table adds only the column
+/// and an index.
+pub fn TableBuilder.references(mut b: TableBuilder, name: str, ref_table: str, nullable: bool = true) {
     let column: str = name.clone()
     column.push("_id")
     let sql_type: str = "INTEGER REFERENCES "
     sql_type.push(ref_table)
     sql_type.push("(id)")
-    b.columns.push(sql.ColumnDef { name: column, sql_type: sql_type, nullable: true, primary_key: false, unique: false, default_expr: .None })
+    b.columns.push(sql.ColumnDef { name: column, sql_type: sql_type, nullable: nullable, primary_key: false, unique: false, default_expr: .None })
 }
 
 /// Add polymorphic reference columns: `<name>_type TEXT` and `<name>_id INTEGER`, the storage
@@ -150,6 +152,42 @@ pub fn TableBuilder.to_sql(b: TableBuilder, dialect: sql.Dialect) -> str fails {
 /// a migration; call it from a migration's `up` or manage the ledger yourself.
 pub fn create_built_table(builder: TableBuilder) needs { sql.Db } fails { sql.Error } {
     let ddl = builder.to_sql(sql.Db.dialect())?
+    sql.exec_script(ddl)?
+}
+
+/// Create a table from a block — the BloodRecord analog of a Rails `create_table ... do |t| ... end`
+/// block. The closure adds columns with the `TableBuilder` helpers (`t.id()`, `t.string("title", false)`,
+/// `t.timestamps()`, ...) and the table is created with the active database dialect. Does not record a
+/// migration; to build a migration's `up` from the same block, use `create_table_sql`.
+pub fn create_table(name: str, f: (mut TableBuilder) -> ()) needs { sql.Db } fails { sql.Error } {
+    let b = TableBuilder.new(name)
+    f(mut b)
+    create_built_table(b)?
+}
+
+/// Render the `CREATE TABLE` DDL a block describes for `dialect`, with dialect-correct quoting and
+/// fail-closed identifier validation. Use it to build a migration's `up` from the column DSL instead
+/// of hand-writing SQL.
+pub fn create_table_sql(name: str, f: (mut TableBuilder) -> (), dialect: sql.Dialect) -> str fails { sql.Error } {
+    let b = TableBuilder.new(name)
+    f(mut b)
+    b.to_sql(dialect)?
+}
+
+/// Render a `DROP TABLE IF EXISTS` statement for `dialect`, with dialect-correct quoting. Use it
+/// as the `down` of a `create_table_sql` migration.
+pub fn drop_table_sql(table: str, dialect: sql.Dialect) -> str fails { sql.Error } {
+    let qb = sql.begin(0u64, 0u64)
+    sql.QueryBuilder.lit(mut qb, "DROP TABLE IF EXISTS ")
+    sql.QueryBuilder.push_ident(mut qb, table)
+    let q = sql.QueryBuilder.finish(qb)
+    let (text, _) = q.build(dialect)?
+    text
+}
+
+/// Drop a table using the active dialect. Does not record a migration.
+pub fn drop_table(table: str) needs { sql.Db } fails { sql.Error } {
+    let ddl = drop_table_sql(table, sql.Db.dialect())?
     sql.exec_script(ddl)?
 }
 

@@ -41,10 +41,15 @@ This walkthrough builds a small blog feature step by step — the same `Article`
 
 ### Step 1 — Create the table
 
-Run the schema SQL against your database. `sql.exec_script` accepts multiple statements:
+Create the table with the block DSL — the analog of a Rails `create_table` migration block. The closure receives a builder; each helper adds a column, and passing `false` as the second argument makes it `NOT NULL`:
 
 ```blood
-sql.exec_script("CREATE TABLE articles(id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, published INTEGER NOT NULL)")?
+create_table("articles", |t| {
+    t.id()
+    t.string("title", false)
+    t.text("body", false)
+    t.boolean("published", false)
+})?
 ```
 
 ### Step 2 — Define the model
@@ -400,7 +405,11 @@ At the rawest level, `related<T>(table, foreign_key, id)` fetches matching rows 
 Add a `comments` table and a `Comment` model to the blog — the same shape as `Article`:
 
 ```blood
-sql.exec_script("CREATE TABLE comments(id INTEGER PRIMARY KEY, article_id INTEGER NOT NULL REFERENCES articles(id), body TEXT NOT NULL)")?
+create_table("comments", |t| {
+    t.id()
+    t.references("article", "articles", false) // article_id INTEGER NOT NULL REFERENCES articles(id)
+    t.text("body", false)
+})?
 
 @derive(sql.Table, Eq, Show)
 @sql.Table(name: "comments")
@@ -590,20 +599,33 @@ Not implementable in Blood, by the same reflection/lifecycle limits as elsewhere
 
 ## Schema and migrations
 
-`create_table_sql<T: sql.Table>(dialect)` renders DDL using Blood SQL metadata. `create_table<T: sql.Table>()` executes it using the active `sql.Db` dialect; it does not register a migration. DDL generated for SQLite and PostgreSQL is checked by tests, but only SQLite has been executed against a live database here.
+`create_model_table_sql<T: sql.Table>(dialect)` renders DDL using Blood SQL metadata. `create_model_table<T: sql.Table>()` executes it using the active `sql.Db` dialect; it does not register a migration. DDL generated for SQLite and PostgreSQL is checked by tests, but only SQLite has been executed against a live database here.
 
-A procedural schema DSL — the analog of a Rails `create_table` block — is available through `TableBuilder`, with no reflection: every column is declared explicitly.
+The main table DSL is a block — the analog of a Rails `create_table` migration block:
+
+```blood
+create_table("articles", |t| {
+    t.id()                          // id INTEGER NOT NULL PRIMARY KEY
+    t.string("title", false)        // TEXT NOT NULL — pass `false` for NOT NULL
+    t.text("body", false)
+    t.boolean("published", false)
+    t.timestamps()                  // created_at, updated_at TEXT
+})?
+```
+
+`create_table(name, block)` creates the table with the active dialect; `create_table_sql(name, block, dialect)` renders the same DDL as a string — use it to build a migration's `up` without writing SQL by hand. There is no reflection: every column is declared explicitly.
+
+Under the hood the block drives a `TableBuilder`, which you can also build directly when you need `column(name, sql_type, nullable, unique, default_expr)` — the explicit escape hatch (`sql_type` and `default_expr` are trusted fragments emitted verbatim — never bound values):
 
 ```blood
 let b = bloodrecord.TableBuilder.new("widgets")
-b.id()                                        // id INTEGER NOT NULL PRIMARY KEY
+b.id()
 b.column("email", "TEXT", false, true, .None) // NOT NULL, UNIQUE
 b.integer("user_id")
-b.timestamps()                                // created_at, updated_at TEXT
 bloodrecord.create_built_table(b)?
 ```
 
-Typed helpers exist for `string`/`text`, `integer`, `bigint`, `real`, `boolean`, and `timestamps`; `column(name, sql_type, nullable, unique, default_expr)` is the explicit escape hatch (`sql_type` and `default_expr` are trusted fragments emitted verbatim — never bound values). `to_sql(dialect)` renders the statement with dialect-correct identifier quoting and fail-closed identifier validation, `create_built_table` executes it, and `index_sql`/`create_index` render and execute `CREATE [UNIQUE] INDEX`. As with `create_table`, none of this records a migration; call it from a migration's `up` or manage the ledger yourself.
+Typed helpers exist for `string`/`text`, `integer`, `bigint`, `real`, and `boolean` (all take a `nullable` flag, defaulting to `true`), plus `timestamps`. `to_sql(dialect)` renders the statement with dialect-correct identifier quoting and fail-closed identifier validation, `create_built_table` executes it, and `index_sql`/`create_index` render and execute `CREATE [UNIQUE] INDEX`. None of this records a migration; call it from a migration's `up` or manage the ledger yourself.
 
 `TableBuilder` also covers the association and key shapes of the Rails migration guide: `references(name, ref_table)` adds a `<name>_id INTEGER REFERENCES <ref_table>(id)` column (in SQLite a foreign key must be declared at table creation), `polymorphic_references(name)` adds `<name>_type TEXT` and `<name>_id INTEGER`, and `primary_key(cols)` declares a table-level composite primary key. `create_join_table(first, second, table_name)` renders and creates a HABTM join table with two NOT NULL `<table>_id` columns, named in lexical order unless `table_name` is given.
 
@@ -612,12 +634,12 @@ Schema changes on existing tables mirror the Rails `SchemaStatements` helpers th
 `bloodrecord.migrate` delegates to `sql.migrate` and takes an ordered list of `sql.Migration` values:
 
 ```blood
+let up = create_table_sql("users", |t| {
+    t.id()
+    t.string("email", false)
+}, sql.Dialect.Sqlite)?
 let migrations: Vec<sql.Migration> = [
-    sql.Migration {
-        version: 1,
-        name: "create_users",
-        up: "CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL)",
-    },
+    sql.Migration { version: 1, name: "create_users", up: up },
 ]
 let applied = bloodrecord.migrate(migrations)?
 ```
@@ -627,13 +649,13 @@ The SQL package maintains a checksummed `schema_migrations` ledger and applies n
 For reversible migrations, `ReversibleMigration { version, name, up, down }` pairs an `up` script with a `down` statement list. `migrate_reversible(migrations)` applies them forward-only exactly like `migrate` (the ledger checksums `up`, like Rails). `rollback_last(migrations)` and `rollback_steps(migrations, steps)` revert the newest applied migrations: for each one they verify the stored `up` checksum, run the `down` statements, and delete the ledger row in one transaction — the analog of `db:rollback` and `db:rollback STEP=n`. `down` statements are trusted migration SQL (the same trust model as Rails' `execute`). Migration status is available through `applied_versions()` and `pending_versions(migrations)`, and `schema_dump()` reports the stored DDL of every user table and index from `sqlite_master` (SQLite-specific) — an honest dump of what the database holds, not a typed `schema.rb` reconstruction.
 
 ```blood
+let up = create_table_sql("articles", |t| {
+    t.id()
+    t.string("title", false)
+}, sql.Dialect.Sqlite)?
+let down: Vec<str> = [drop_table_sql("articles", sql.Dialect.Sqlite)?]
 let migrations: Vec<ReversibleMigration> = [
-    ReversibleMigration {
-        version: 1,
-        name: "create_articles",
-        up: "CREATE TABLE articles(id INTEGER PRIMARY KEY, title TEXT NOT NULL)",
-        down: ["DROP TABLE articles"],
-    },
+    ReversibleMigration { version: 1, name: "create_articles", up: up, down: down },
 ]
 assert migrate_reversible(migrations)? == 1
 add_column("articles", "published", "INTEGER", false, .None)?
