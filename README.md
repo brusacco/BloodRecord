@@ -2,6 +2,8 @@
 
 BloodRecord is an experimental, Rails-inspired ORM prototype for Blood 0.0.25. It is **not yet a clone of Active Record**. Blood and its SQL adapters are pre-alpha. The sections below describe the current API and its limitations; they are not a promise of Rails compatibility.
 
+**Why this project exists:** BloodRecord is an experiment to explore Blood's capabilities and to find out how a complete library or framework could be ported to the language. It rebuilds the core of a framework of known shape — Rails' Active Record — in Blood: models, validation, queries, associations, callbacks, timestamps, optimistic locking, and migrations with a checksummed ledger. The goal is not Rails parity; it is a working reference for a port of this size, recording what maps naturally (the SQL layer, the table DSL, the migration ledger), what needs redesign (declarative validation, callback composition), and what is impossible without runtime reflection (STI, dynamic finders). Every gap found is listed in the [coverage table](#active-record-basics-coverage).
+
 **How to read this README:** if you are new, follow the [Quick start](#quick-start) and then the feature sections in order — each one adds a capability to the same running example, step by step. The [Active Record Basics coverage](#active-record-basics-coverage) table, the [benchmark](#file-backed-sqlite-workload-benchmark) and the [SQLite C backend notes](#possible-sqlite-c-backend-feasibility-notes) are reference material. Every code example is verified: it compiles and passes in the test suite, which runs it against in-memory SQLite; the `assert` lines show the expected results.
 
 ## Contents
