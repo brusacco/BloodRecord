@@ -758,3 +758,7 @@ The benchmark gap above is a backend gap, not an ORM gap: bsqlite (pre-alpha, pu
 **Trade-offs:** ~30-50x faster scans, a mature engine (WAL, FTS5, EXPLAIN, virtual tables) and a battle-tested file format — against a C memory-safety boundary (leaks/UAF become possible where pure Blood cannot express them), harder WebAssembly builds, more FFI code to maintain, and the `allow_ffi` grant step. bsqlite keeps its niche as the zero-dependency pure-Blood option, and both drivers would share the same on-disk format.
 
 **Positioning:** this would be an `sql`-ecosystem package (`sql.csqlite`), not a BloodRecord change — the ORM is backend-agnostic by design. Scope estimate: ~15-20 `sqlite3.h` functions, roughly 1-2k lines of careful FFI plus tests, with the BloodRecord suite as the acceptance gate.
+
+## License
+
+BloodRecord is released under the [MIT License](LICENSE).
