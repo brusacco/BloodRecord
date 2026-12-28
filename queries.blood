@@ -1,0 +1,94 @@
+namespace bloodrecord
+
+/// Load records by an integer foreign key. Identifiers are checked by sql.ident;
+/// the foreign key value is always bound as a parameter.
+pub fn related<T: sql.Row>(table: str, foreign_key: str, id: i64) -> Vec<T> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM ${sql.ident(table)} WHERE ${sql.ident(foreign_key)} = $id".query_as<T>()?
+}
+
+/// Load one optional row by its integer primary key.
+pub fn find<T: sql.Row>(table: str, id: i64) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM ${sql.ident(table)} WHERE ${sql.ident("id")} = $id".query_opt<T>()?
+}
+
+/// Load all rows from a checked table name.
+pub fn all<T: sql.Row>(table: str) -> Vec<T> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM ${sql.ident(table)}".query_as<T>()?
+}
+
+/// Count all rows in a checked table name.
+pub fn count(table: str) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM ${sql.ident(table)}".scalar<i64>()?
+}
+
+/// Load at most one row for a foreign key. Multiple matches are a decode error.
+pub fn related_one<T: sql.Row>(table: str, foreign_key: str, id: i64) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM ${sql.ident(table)} WHERE ${sql.ident(foreign_key)} = $id".query_opt<T>()?
+}
+
+/// Return the row with the smallest integer id, if one exists.
+pub fn first<T: sql.Row>(table: str) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM ${sql.ident(table)} ORDER BY ${sql.ident("id")} ASC LIMIT 1".query_opt<T>()?
+}
+
+/// Return the row with the largest integer id, if one exists.
+pub fn last<T: sql.Row>(table: str) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM ${sql.ident(table)} ORDER BY ${sql.ident("id")} DESC LIMIT 1".query_opt<T>()?
+}
+
+/// Return all rows matching a text value, using a bound parameter.
+pub fn where_text<T: sql.Row>(table: str, column: str, value: str) -> Vec<T> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM ${sql.ident(table)} WHERE ${sql.ident(column)} = $value".query_as<T>()?
+}
+
+/// Find by an explicitly named integer key, for legacy primary keys.
+pub fn find_by_key<T: sql.Row>(table: str, key: str, id: i64) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM ${sql.ident(table)} WHERE ${sql.ident(key)} = $id".query_opt<T>()?
+}
+
+/// Find the first row with a matching text field.
+pub fn find_by_text<T: sql.Row>(table: str, column: str, value: str) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM ${sql.ident(table)} WHERE ${sql.ident(column)} = $value LIMIT 1".query_opt<T>()?
+}
+
+/// Find the first row matching every column/value pair — the analog of Rails' `find_by(hash)`.
+/// Filters are ANDed and each value is bound as a parameter. An empty list matches an
+/// arbitrary row, like `take`.
+pub fn find_by<T: sql.Row>(table: str, filters: [Assign]) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    let conditions: Vec<sql.Query> = []
+    for filter in filters {
+        conditions.push(sql.eq(sql.ident(filter.column), filter.value))
+    }
+    let predicate = sql.where_all(conditions)
+    sql"SELECT * FROM ${sql.ident(table)} $predicate LIMIT 1".query_opt<T>()?
+}
+
+/// Delete rows matching an integer key, without model callbacks.
+pub fn delete_by_key(table: str, key: str, id: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"DELETE FROM ${sql.ident(table)} WHERE ${sql.ident(key)} = $id".exec()?
+}
+
+/// Find a single record by integer primary key, failing when missing.
+pub fn find_required<T: sql.Row>(table: str, key: str, id: i64) -> T needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM ${sql.ident(table)} WHERE ${sql.ident(key)} = $id".query_one<T>()?
+}
+
+/// Return an arbitrary row if one exists, without imposing an order.
+pub fn take<T: sql.Row>(table: str) -> Option<T> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT * FROM ${sql.ident(table)} LIMIT 1".query_opt<T>()?
+}
+
+/// Insert a row without running validations, returning the affected row count. This is the raw
+/// insert path; use `save` when validation and persistence-state tracking are wanted.
+pub fn insert<T: Model>(model: T) -> i64 needs { sql.Db } fails { sql.Error } {
+    Model.insert_query<T>(model).exec()?
+}
+
+/// Insert many rows in one or a few statements, without validations or callbacks. `cols` names
+/// the columns in order; `encode` pushes each row's values as SQL `Val`s in the same order. The
+/// encoder must be infallible: use `sql.int`, `sql.text`, and the other `sql` value
+/// constructors (for fallible conversions, call `sql.insert_many` directly). Empty `rows`
+/// inserts nothing and returns 0. Multi-chunk inserts run inside one transaction and roll back.
+pub fn insert_all<R>(table: str, cols: [str], rows: [R], encode: |R, mut Vec<sql.Val>| -> () from { encode }) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.insert_many(table, cols, rows, encode)?
+}

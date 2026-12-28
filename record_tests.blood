@@ -322,14 +322,14 @@ test "insert_all bulk inserts rows in order" {
 test "save_unique rejects duplicates and allows the same row on update" {
     provide { std.sys.Clock.Live, sql.sqlite.Memory } {
         sql.exec_script("CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT NOT NULL)")?
-        let fresh: Vec<UniqueRule> = [UniqueRule { column: "email", value: sql.text("ada@example.com"), exclude_id: .None, scopes: [] }]
+        let fresh: Vec<UniqueRule> = [UniqueRule { column: "email", value: sql.text("ada@example.com"), exclude_column: "id", exclude_id: .None, scopes: [] }]
         let created = save_unique(User { id: 1, email: "ada@example.com" }, .New, "users", fresh)?
         assert created is .Saved(_)
-        let duplicate: Vec<UniqueRule> = [UniqueRule { column: "email", value: sql.text("ada@example.com"), exclude_id: .None, scopes: [] }]
+        let duplicate: Vec<UniqueRule> = [UniqueRule { column: "email", value: sql.text("ada@example.com"), exclude_column: "id", exclude_id: .None, scopes: [] }]
         let dup = save_unique(User { id: 2, email: "ada@example.com" }, .New, "users", duplicate)?
         assert dup is .Invalid(_)
         assert count("users")? == 1
-        let self_rule: Vec<UniqueRule> = [UniqueRule { column: "email", value: sql.text("ada@example.com"), exclude_id: .Some(1), scopes: [] }]
+        let self_rule: Vec<UniqueRule> = [UniqueRule { column: "email", value: sql.text("ada@example.com"), exclude_column: "id", exclude_id: .Some(1), scopes: [] }]
         let unchanged = save_unique(User { id: 1, email: "ada@example.com" }, .Persisted, "users", self_rule)?
         assert unchanged is .Saved(_)
     }
@@ -1242,12 +1242,12 @@ test "scoped uniqueness limits the check to matching rows" {
     provide { std.sys.Clock.Live, sql.sqlite.Memory } {
         sql.exec_script("CREATE TABLE posts(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL, title TEXT NOT NULL)")?
         let scope_1: Vec<UniqueScope> = [UniqueScope { column: "user_id", value: sql.int(1) }]
-        let rule_1: Vec<UniqueRule> = [UniqueRule { column: "title", value: sql.text("Intro"), exclude_id: .None, scopes: scope_1 }]
+        let rule_1: Vec<UniqueRule> = [UniqueRule { column: "title", value: sql.text("Intro"), exclude_column: "id", exclude_id: .None, scopes: scope_1 }]
         assert save_unique(Post { id: 1, user_id: 1, title: "Intro" }, .New, "posts", rule_1)? is .Saved(_)
         let scope_2: Vec<UniqueScope> = [UniqueScope { column: "user_id", value: sql.int(2) }]
-        let rule_2: Vec<UniqueRule> = [UniqueRule { column: "title", value: sql.text("Intro"), exclude_id: .None, scopes: scope_2 }]
+        let rule_2: Vec<UniqueRule> = [UniqueRule { column: "title", value: sql.text("Intro"), exclude_column: "id", exclude_id: .None, scopes: scope_2 }]
         assert save_unique(Post { id: 2, user_id: 2, title: "Intro" }, .New, "posts", rule_2)? is .Saved(_)
-        let dup: Vec<UniqueRule> = [UniqueRule { column: "title", value: sql.text("Intro"), exclude_id: .None, scopes: [UniqueScope { column: "user_id", value: sql.int(2) }] }]
+        let dup: Vec<UniqueRule> = [UniqueRule { column: "title", value: sql.text("Intro"), exclude_column: "id", exclude_id: .None, scopes: [UniqueScope { column: "user_id", value: sql.int(2) }] }]
         assert save_unique(Post { id: 3, user_id: 2, title: "Intro" }, .New, "posts", dup)? is .Invalid(_)
         assert count("posts")? == 2
     }

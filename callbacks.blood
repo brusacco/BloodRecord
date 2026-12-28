@@ -122,7 +122,8 @@ pub fn Record.save_lifecycle<T: Model + LifecycleModel + std.Clone>(mut record: 
 /// `CallbackAbort` from `before_destroy` prevents the delete and propagates to the caller;
 /// `after_destroy` runs after the delete commits, cannot abort, and its returned copy is not
 /// threaded anywhere — use `before_destroy` to halt conditionally. Propagates `CallbackAbort`;
-/// catch it to mirror a halted `destroy`.
+/// catch it to mirror a halted `destroy`. The delete fails with `Usage` unless it affects
+/// exactly one row.
 pub fn destroy_lifecycle<T: Model + DeletableModel + LifecycleModel + std.Clone>(model: T) -> i64 needs { sql.Db } fails { CallbackAbort, sql.Error } {
     let candidate = match LifecycleModel.before_destroy(model)? {
         .Some(value) => value,
@@ -155,6 +156,7 @@ pub trait SqlCallbacks {
 }
 
 /// Validate, then execute callbacks and the write in one transaction.
+/// Fails with `Usage` when the write affects fewer than one row.
 /// These hooks carry SQL side effects around the write; for the Rails model lifecycle (hooks
 /// that modify the model, validation and abort semantics) use `LifecycleModel` instead.
 pub fn save_with_callbacks<T: Model + SqlCallbacks>(model: T, state: PersistenceState) -> SaveResult needs { sql.Db } fails { sql.Error } {
@@ -192,7 +194,8 @@ pub trait SqlDestroyCallbacks {
     fn after_destroy(model: Self) -> Vec<sql.Query>
 }
 
-/// Delete a persisted record atomically with its SQL destroy hooks.
+/// Delete a persisted record atomically with its SQL destroy hooks. Fails with `Usage` unless
+/// exactly one row is deleted.
 pub fn Record.destroy<T: Model + DeletableModel + SqlDestroyCallbacks>(mut record: Record<T>) -> i64 needs { sql.Db } fails { sql.Error } {
     if record.state() != .Persisted { fail sql.Error.Usage }
     let before = SqlDestroyCallbacks.before_destroy<T>(record.value)

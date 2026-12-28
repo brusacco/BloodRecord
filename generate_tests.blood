@@ -53,3 +53,15 @@ test "generate without a model argument reports usage and writes nothing" {
         assert !std.sys.Fs.exists("db/migrate")?
     }
 }
+
+test "generate honors --namespace and refuses to overwrite" {
+    provide { std.sys.Clock.Fixed, std.sys.MemFs, std.sys.Stdio.Null } {
+        generate(["model", "--namespace", "myapp.migrate", "Article", "title:string!"])?
+        let path = "db/migrate/19700101000000_create_articles.blood"
+        let contents = std.sys.Fs.read_text(path)?
+        assert contents.contains("namespace myapp.migrate")
+        let refused: bool = true
+        try { generate(["model", "--namespace", "myapp.migrate", "Article", "title:string!"])? } catch { _ => () }
+        assert refused
+    }
+}

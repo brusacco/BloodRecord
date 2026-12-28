@@ -10,6 +10,7 @@ BloodRecord is an experimental, Rails-inspired ORM prototype for Blood 0.0.25. I
 - [Quick start](#quick-start)
 - [Using BloodRecord as a dependency](#using-bloodrecord-as-a-dependency)
 - [Models and persistence](#models-and-persistence)
+- [Save paths](#save-paths)
 - [Timestamps](#timestamps)
 - [Validation](#validation)
 - [Queries](#queries)
@@ -199,6 +200,24 @@ For generated IDs, a model can also implement `ReturningModel` and `sql.Row`, an
 
 Queries supplied by model authors must use bound values, a correctly scoped `WHERE` for updates, and a database unique constraint where uniqueness is required. BloodRecord does not inspect or restrict these queries. Directly calling the `sql.Table` CRUD methods bypasses BloodRecord validation.
 
+## Save paths
+
+BloodRecord offers nine save paths; each adds one capability to `save` (validate, then write, advancing the `Record` state only on a single-row write). They do not compose with each other — pick the one that covers your needs, or hand-roll the combination (Blood traits are pure, so a trait cannot declare the services a composed pipeline needs):
+
+| Function | Adds | Zero-row write |
+| --- | --- | --- |
+| `save` | validation + write; `.New`/`.Persisted` dispatch | `.Saved(0)`, state unchanged |
+| `save_unchecked` | skips validation | same as `save` |
+| `save_bang` | fails `InvalidRecord` when invalid | same as `save` |
+| `save_unique` | + database uniqueness check (advisory — see [Validation](#validation)) | same as `save` |
+| `save_lifecycle` | + `LifecycleModel` hooks, model-threading, `CallbackAbort` → `.Invalid` on `"base"` | `.Saved(0)`, state unchanged |
+| `save_with_callbacks` | + `SqlCallbacks` SQL hooks inside the write transaction | fails `Usage` |
+| `save_timestamped` | + RFC3339 `created_at`/`updated_at` from the Clock | `.Saved(0)`, value and state unchanged |
+| `save_locked` | + optimistic `lock_version` check (`.Stale` on a lost update) | `.Stale` for persisted records; inserts skip the check |
+| `save_returning` | + `RETURNING` refresh of the record from the written row | multi-row returns roll back |
+
+The zero-row column is the one place the paths disagree: the plain and lifecycle paths tolerate a zero-row write (e.g. an update whose `WHERE` matches nothing) and simply do not advance state, while the transactional SQL-hook paths treat it as a `Usage` error because their hooks assume the row existed. Deletes differ too: `Record.delete` returns the affected count and marks the record destroyed only for one row, while `destroy_lifecycle`, `Record.destroy` and `destroy_with_dependents` fail `Usage` unless exactly one row is deleted.
+
 ## Timestamps
 
 Add `created_at`/`updated_at` to the example. The model gains two `TEXT` fields and supplies them in its queries; then implement one method — `TimestampedModel.with_timestamps` — and call `save_timestamped()` instead of `save()`.
@@ -271,7 +290,7 @@ Any helper's message can be replaced by calling `add` directly. Validation runs 
 
 Rails' declarative `validates :field, ...` macros need runtime reflection to discover fields, which Blood lacks; the BloodRecord equivalent is calling these helpers explicitly inside `Model.validate`, which is also where custom validations (`validate :method`) and conditional validations (`:if`/`:unless` — plain `if` statements) live. Rails' `:allow_nil`/`:allow_blank` options map to guarding the helper call on the model value (typed Blood fields are non-null by default; use `Option<str>` fields or an `if !value.is_empty()` guard). The `:on` create/update contexts and `validates_associated` are not implementable: the pure `Model.validate` trait receives no persistence state and there is no association reflection.
 
-Uniqueness needs the database, so it lives outside the pure `Model` trait: `validate_unique(table, rules, errors)` runs one `COUNT` per `UniqueRule { column, value, exclude_id, scopes }` and adds `"has already been taken"` per violated rule; `save_unique(model, state, table, rules)` validates, checks uniqueness, and writes in one call. Pass `.None` for `exclude_id` when inserting and the row's own `id` when updating. `scopes` is a list of `UniqueScope { column, value }` pairs narrowing the check to matching rows — the analog of `uniqueness: { scope: }`. Case-insensitive uniqueness (`case_sensitive: false`) is not implemented; SQLite's `=` is case-sensitive for text.
+Uniqueness needs the database, so it lives outside the pure `Model` trait: `validate_unique(table, rules, errors)` runs one `COUNT` per `UniqueRule { column, value, exclude_column, exclude_id, scopes }` and adds `"has already been taken"` per violated rule; `save_unique(model, state, table, rules)` validates, checks uniqueness, and writes in one call. Pass `.None` for `exclude_id` when inserting and the row's own key when updating; `exclude_column` names the column the exclusion predicate targets — `"id"` unless the primary key is named otherwise. `scopes` is a list of `UniqueScope { column, value }` pairs narrowing the check to matching rows — the analog of `uniqueness: { scope: }`. The check and the write are not in one transaction: under concurrent inserts two writers can both pass the check (the same race Rails has), so the durable guard is a database `UNIQUE` index — declare one with `TableBuilder.column(..., unique: true, ...)` or `index_sql(..., unique: true, ...)`; `validate_unique` is advisory friendliness on top. Case-insensitive uniqueness (`case_sensitive: false`) is not implemented; SQLite's `=` is case-sensitive for text.
 
 `Record.save_bang()` is the analog of Rails' `save!`: it fails with `InvalidRecord { errors }` instead of returning `.Invalid`, so `try`/`catch` around it surfaces validation failures as errors. `insert(model)` writes a row without running validations. `insert_all(table, cols, rows, encode)` bulk-inserts rows in one or a few statements (chunked, transactional on SQLite) through an infallible encoder closure; for fallible value conversion call `sql.insert_many` directly.
 
@@ -715,6 +734,8 @@ pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fa
 ```
 
 The package also ships a `bloodrecord.main` program, but it only runs when bloodrecord is the build-root package (its own checkout or a workspace member); a dependency's `main` is not a runnable entry from an external package.
+
+Pass `--namespace <ns>` to stamp a `namespace` header into the generated file — useful when the registry and command files live in another namespace; without it the file inherits the consuming package's namespace. The generator refuses to overwrite an existing file (`sql.Error.Usage`).
 
 Column specs are `name:type`, with types `string`, `text`, `integer`, `bigint`, `real`, `boolean`, and `references` (adds `<name>_id` referencing the pluralized table); a trailing `!` makes the column `NOT NULL`. The model name is pluralized and snake-cased for the table (`Article` → `articles`), and the file version is the current UTC time as `YYYYMMDDHHMMSS` (`migration_version()` does this by hand if you prefer). The emitted file uses the block DSL and contains no hand-written SQL:
 

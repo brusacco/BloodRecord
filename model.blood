@@ -92,11 +92,14 @@ pub struct InvalidRecord {
     pub errors: Errors,
 }
 
-/// A uniqueness rule checked against the database before writing. `exclude_id` lets an update
-/// ignore its own row; pass `.None` when inserting a new record.
+/// A uniqueness rule checked against the database before writing. `exclude_column` names the
+/// column the self-exclusion predicate targets — `"id"` unless the primary key is named
+/// otherwise. `exclude_id` lets an update ignore its own row; pass `.None` when inserting a
+/// new record.
 pub struct UniqueRule {
     pub column: str,
     pub value: sql.Val,
+    pub exclude_column: str,
     pub exclude_id: Option<i64>,
     pub scopes: Vec<UniqueScope>,
 }
@@ -119,7 +122,7 @@ pub fn validate_unique(table: str, rules: [UniqueRule], mut errors: Errors) need
             conditions.push(sql.eq(sql.ident(scope.column), scope.value))
         }
         if rule.exclude_id is .Some(id) {
-            conditions.push(sql.ne(sql.ident("id"), id))
+            conditions.push(sql.ne(sql.ident(rule.exclude_column), id))
         }
         let predicate = sql.where_all(conditions)
         let taken: i64 = sql"SELECT COUNT(*) FROM ${sql.ident(table)} $predicate".scalar<i64>()?
@@ -129,7 +132,9 @@ pub fn validate_unique(table: str, rules: [UniqueRule], mut errors: Errors) need
 
 /// Validate, check uniqueness rules against the database, then write. The table name is passed
 /// explicitly because the `Model` trait does not expose it. Returns `Invalid` with all errors
-/// (model validation plus uniqueness) when anything fails, without executing a write.
+/// (model validation plus uniqueness) when anything fails, without executing a write. The check
+/// and the write are not in one transaction — under concurrent inserts two writers can both
+/// pass the check, so a database `UNIQUE` index is the durable guard.
 pub fn save_unique<T: Model>(model: T, state: PersistenceState, table: str, rules: [UniqueRule]) -> SaveResult needs { sql.Db } fails { sql.Error } {
     let errors = T.validate(model)
     validate_unique(table, rules, mut errors)?
