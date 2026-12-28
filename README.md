@@ -2,6 +2,8 @@
 
 BloodRecord is an experimental, Rails-inspired ORM prototype for Blood 0.0.25. It is **not yet a clone of Active Record**. Blood and its SQL adapters are pre-alpha. The sections below describe the current API and its limitations; they are not a promise of Rails compatibility.
 
+**How to read this README:** if you are new, follow the [Quick start](#quick-start) and then the feature sections in order — each one adds a capability to the same running example, step by step. The [Active Record Basics coverage](#active-record-basics-coverage) table, the [benchmark](#file-backed-sqlite-workload-benchmark) and the [SQLite C backend notes](#possible-sqlite-c-backend-feasibility-notes) are reference material. Every code example is verified: it compiles and passes in the test suite, which runs it against in-memory SQLite; the `assert` lines show the expected results.
+
 ## Contents
 
 - [Setup and verification](#setup-and-verification)
@@ -35,11 +37,21 @@ The package depends on Blood's `sql` and `sql.sqlite`. Tests use in-memory SQLit
 
 ## Quick start
 
-A complete flow: create the table, define the model, then create, read, update and delete a record. Every code example in this README is verified — the snippets compile and pass in the test suite, which runs them against in-memory SQLite inside `provide` scopes; the examples below show the essential lines.
+This walkthrough builds a small blog feature step by step — the same `Article` example the rest of the guide extends. Follow the steps in order.
+
+### Step 1 — Create the table
+
+Run the schema SQL against your database. `sql.exec_script` accepts multiple statements:
 
 ```blood
 sql.exec_script("CREATE TABLE articles(id INTEGER PRIMARY KEY, title TEXT NOT NULL, body TEXT NOT NULL, published INTEGER NOT NULL)")?
+```
 
+### Step 2 — Define the model
+
+A model is a struct plus a `Model` implementation (validation + the insert and update queries) and, when it can be deleted, a `DeletableModel` implementation. There is no schema introspection — you declare the fields and the SQL explicitly. The `sql"..."` interpolator binds every value as a parameter, so the queries are injection-safe by construction.
+
+```blood
 @derive(sql.Table, Eq, Show)
 @sql.Table(name: "articles")
 pub struct Article {
@@ -69,32 +81,52 @@ impl DeletableModel for Article {
         sql"DELETE FROM articles WHERE id = ${article.id}"
     }
 }
+```
 
-// Create: validate, insert, and track the record's state
+### Step 3 — Create a record
+
+`Record.new` starts in `.New` state. `save` validates, then inserts; `Saved(1)` reports one affected row and the record moves to `.Persisted`.
+
+```blood
 let article = Record.new(Article { id: 1, title: "Hello BloodRecord", body: "First post", published: false })
 assert article.save()? is .Saved(1)
 assert article.state() == .Persisted
+```
 
-// Read: find returns an Option — .None when the row is missing
+### Step 4 — Read it back
+
+`find` returns an `Option` — `.None` when the row is missing (unlike Rails `find`, which raises):
+
+```blood
 let found = find<Article>("articles", 1)?
 if found is .Some(row) {
     assert row.title == "Hello BloodRecord"
     assert !row.published
 } else { assert false }
+```
 
-// Update: mutate the fields and save again
+### Step 5 — Update it
+
+Mutate the fields on `record.value` and `save` again; the record's state selects the update query:
+
+```blood
 article.value.published = true
 assert article.save()? is .Saved(1)
 let reloaded = find<Article>("articles", 1)?
 if reloaded is .Some(row) { assert row.published } else { assert false }
+```
 
-// Delete: exactly one deleted row marks the record .Destroyed
+### Step 6 — Delete it
+
+`delete` runs your `delete_query`; deleting exactly one row marks the record `.Destroyed`:
+
+```blood
 assert article.delete()? == 1
 assert article.state() == .Destroyed
 assert count("articles")? == 0
 ```
 
-`save` runs validation and inserts or updates according to the record's state; `Saved(affected)` reports the write. The sections below cover each piece in detail.
+That is the whole CRUD loop. The sections that follow each add one capability to this same example: validation, queries, associations, timestamps, optimistic locking, callbacks, and migrations.
 
 ## Models and persistence
 
@@ -135,7 +167,36 @@ Queries supplied by model authors must use bound values, a correctly scoped `WHE
 
 ## Timestamps
 
-A model may implement `TimestampedModel.with_timestamps(model, now, is_new)` and return an updated model. `Record.save_timestamped()` obtains the UTC wall clock from `std.sys.Clock`, formats it as RFC3339, and invokes that method before validation and persistence. The model decides how to set its fields and supply them in SQL. The record value and state change only after a successful write affecting exactly one row. This is opt-in and does not run the SQL callback path. The wrapper must still be reloaded or discarded if an outer transaction rolls back.
+Add `created_at`/`updated_at` to the example. The model gains two `TEXT` fields and supplies them in its queries; then implement one method — `TimestampedModel.with_timestamps` — and call `save_timestamped()` instead of `save()`.
+
+The full model, the same shape as `Article` plus the two new columns:
+
+```blood
+@derive(sql.Table, Eq, Show)
+@sql.Table(name: "timed_articles")
+pub struct TimedArticle {
+    pub id: i64,
+    pub title: str,
+    pub created_at: str,
+    pub updated_at: str,
+}
+
+impl Model for TimedArticle {
+    fn validate(article: TimedArticle) -> Errors {
+        let errors = Errors.new()
+        errors.presence("title", article.title)
+        errors
+    }
+    fn insert_query(article: TimedArticle) -> sql.Query {
+        sql"INSERT INTO timed_articles(id, title, created_at, updated_at) VALUES(${article.id}, ${article.title}, ${article.created_at}, ${article.updated_at})"
+    }
+    fn update_query(article: TimedArticle) -> sql.Query {
+        sql"UPDATE timed_articles SET title = ${article.title}, updated_at = ${article.updated_at} WHERE id = ${article.id}"
+    }
+}
+```
+
+The feature itself is one method. `save_timestamped()` reads the UTC wall clock from `std.sys.Clock` (`Clock.Fixed` in tests, `Clock.Live` in apps), formats it as RFC3339, and invokes this before validation and persistence:
 
 ```blood
 impl TimestampedModel for TimedArticle {
@@ -149,7 +210,6 @@ impl TimestampedModel for TimedArticle {
     }
 }
 
-// With a Clock service in scope (Clock.Fixed in tests, Clock.Live in apps):
 let record = Record.new(TimedArticle { id: 1, title: "Hello", created_at: "", updated_at: "" })
 assert record.save_timestamped()? is .Saved(1)
 assert !record.value.created_at.is_empty()
@@ -160,9 +220,20 @@ assert record.save_timestamped()? is .Saved(1)
 assert record.value.created_at == created   // created_at survives the update
 ```
 
+This is opt-in and does not run the SQL callback path. The record value and state change only after a successful write affecting exactly one row; as always, reload or discard the wrapper if an outer transaction rolls back.
+
 ## Validation
 
-`Errors.new()` accumulates field errors. Methods include `add`, `presence`, `absence`, `acceptance`, `confirmation`, `min_bytes`, `max_bytes`, `length_is`, `in_range`, `format`, `inclusion`, `exclusion`, the numericality comparisons `greater_than`, `greater_than_or_equal_to`, `less_than`, `less_than_or_equal_to`, `equal_to`, `other_than`, `odd`, `even`, plus `is_empty`, `count`, `all`, `full_messages`, `field_errors` (one field's messages, Rails' `errors[:field]`), and `clear`. Length methods count UTF-8 **bytes**, not characters. The numericality helpers take typed `i64` values, so a typed integer field is always numeric by construction (`only_integer` is meaningless for `i64` fields; `in_range` covers an inclusive interval). Blood has no regex in its standard library, so `format` takes a caller-supplied predicate closure (`|str| -> bool`) plus a message; use it for pattern checks you implement yourself. `inclusion`/`exclusion` are generic over any `std.Eq` type, including `str` and integers. `full_messages` renders each error as `"field message"` for display, and every helper's message can be replaced by calling `add` directly. Validation only runs automatically through BloodRecord `save` or `Record.save`; validation errors are not attached to the underlying model.
+Validation is plain code: accumulate field errors inside `Model.validate` with `Errors.new()` and its helpers. There are no declarative macros — Rails' `validates :field, ...` needs runtime reflection to discover fields, which Blood lacks. The helpers come in groups:
+
+- **Presence / blank:** `presence`, `absence`, `acceptance`, `confirmation`
+- **Length** (counts UTF-8 **bytes**, not characters): `min_bytes`, `max_bytes`, `length_is`
+- **Numericality** (typed `i64`, so a typed integer field is always numeric by construction; `in_range` is inclusive): `in_range`, `greater_than`, `greater_than_or_equal_to`, `less_than`, `less_than_or_equal_to`, `equal_to`, `other_than`, `odd`, `even`
+- **Format:** `format` takes a caller-supplied predicate closure (`|str| -> bool`) plus a message — Blood has no regex in its standard library, so you write the pattern check yourself
+- **Set membership:** `inclusion` / `exclusion`, generic over any `std.Eq` type (`str`, integers, …)
+- **Inspect / reset:** `add` (a custom message), `is_empty`, `count`, `all`, `full_messages` (renders `"field message"` for display), `field_errors` (one field's messages, Rails' `errors[:field]`), `clear`
+
+Any helper's message can be replaced by calling `add` directly. Validation runs automatically only through BloodRecord `save` or `Record.save`, and validation errors are not attached to the underlying model.
 
 Rails' declarative `validates :field, ...` macros need runtime reflection to discover fields, which Blood lacks; the BloodRecord equivalent is calling these helpers explicitly inside `Model.validate`, which is also where custom validations (`validate :method`) and conditional validations (`:if`/`:unless` — plain `if` statements) live. Rails' `:allow_nil`/`:allow_blank` options map to guarding the helper call on the model value (typed Blood fields are non-null by default; use `Option<str>` fields or an `if !value.is_empty()` guard). The `:on` create/update contexts and `validates_associated` are not implementable: the pure `Model.validate` trait receives no persistence state and there is no association reflection.
 
@@ -172,6 +243,7 @@ Uniqueness needs the database, so it lives outside the pure `Model` trait: `vali
 
 ```blood
 // Accumulate errors inside Model.validate
+let article = Article { id: 1, title: "", body: "ab", published: false }
 let errors = Errors.new()
 errors.presence("title", article.title)
 errors.min_bytes("body", article.body, 10)
@@ -182,7 +254,7 @@ let messages = errors.full_messages()
 assert messages[0] == "title must be present"
 assert messages[3] == "email must be longer than 3 characters"
 
-// save_bang surfaces validation failures as errors
+// save_bang (here with the User model from the Models section) surfaces validation as an error
 let rec = Record.new(User { id: 2, email: "" })
 let is_email_error: bool = try {
     let _ = rec.save_bang()?
@@ -213,9 +285,22 @@ relation.limit(10)
 let users = relation.all<User>()?
 ```
 
-Filters are combined with AND; `where_null` and `where_not_null` support null checks. Beyond equality, relations support `where_ne`, `where_gt`, `where_ge`, `where_lt`, `where_le`, `where_like`, `where_in`, `where_not_in`, and `where_any` (an OR group of `sql.Query` predicates, AND-combined with the other filters; build the predicates with the `sql` clause helpers such as `sql.eq`/`sql.gt`). Order clauses follow their insertion order, and a negative limit fails with `sql.Error.Usage`. Values are bound and identifiers are validated by `sql.ident`. These methods mutate the relation; they do not currently implement Rails' immutable chainable relation API. Results load eagerly. `relation.count()` and `relation.exists()` respect both filters and the relation limit; ordering affects neither — count emits a direct `COUNT(*)` unless a limit or offset forces the subquery, and exists stops at the first row with `SELECT 1 ... LIMIT 1`. Generic comparison values need explicit types at the call site (for example an `i64` suffix on literals), because Blood does not infer literal types for generic parameters.
+Filters combine with AND. Beyond equality (`where_text`/`where_int`), relations support `where_null`/`where_not_null` (null checks), `where_ne`, `where_gt`, `where_ge`, `where_lt`, `where_le`, `where_like`, `where_in`, `where_not_in`, and `where_any` (an OR group of `sql.Query` predicates, AND-combined with the other filters — build the predicates with the `sql` clause helpers such as `sql.eq`/`sql.gt`).
 
-Relations also support `where_between(column, low, high)` — an inclusive range, the analog of `where(age: 20..30)` — and `offset(count)`, the analog of `offset`/`skip`. Portable SQL requires a limit next to an offset: a bare offset fails with `sql.Error.Usage` (several engines refuse `OFFSET` without `LIMIT`), and negative limits or offsets fail the same way. `Relation.pluck<T>(relation, column)` loads one column as a typed `Vec<T>` (the analog of `pluck`; an `ids` list is a pluck of the id column) and honors ordering, limit and offset. Calculations — `Relation.sum<T>`, `Relation.average<T>`, `Relation.minimum<T>` and `Relation.maximum<T>` (the analogs of `sum`/`average`/`minimum`/`maximum`) — aggregate the filtered set, ignore ordering and limits, and return `.None` for an empty set where Rails returns `0`/`0.0`.
+A few things to keep in mind:
+
+- **The methods mutate the relation** — they do not implement Rails' immutable chainable API — and results load eagerly.
+- **Order clauses follow insertion order**; a negative limit fails with `sql.Error.Usage`.
+- **Values are bound and identifiers validated** by `sql.ident`.
+- **Generic comparison values need an explicit type at the call site** (for example an `i64` suffix on literals) — Blood does not infer literal types for generic parameters.
+- `count()` and `exists()` respect filters and the limit; **ordering affects neither** — count emits a direct `COUNT(*)` unless a limit or offset forces the subquery, and exists stops at the first row with `SELECT 1 ... LIMIT 1`.
+
+Relations also support:
+
+- `where_between(column, low, high)` — an inclusive range, the analog of `where(age: 20..30)`
+- `offset(count)` — the analog of `offset`/`skip`. Portable SQL requires a limit next to an offset: a bare offset fails with `sql.Error.Usage` (several engines refuse `OFFSET` without `LIMIT`), and negative limits or offsets fail the same way
+- `Relation.pluck<T>(relation, column)` — loads one column as a typed `Vec<T>` (the analog of `pluck`; an `ids` list is a pluck of the id column), honoring ordering, limit and offset
+- Calculations — `Relation.sum<T>`, `Relation.average<T>`, `Relation.minimum<T>` and `Relation.maximum<T>` — aggregate the filtered set, ignore ordering and limits, and return `.None` for an empty set where Rails returns `0`/`0.0`
 
 Common patterns on the same shape of table (seeded here with 25 rows: `id` 1..=25, `email` `"user"`, `age = id`):
 
@@ -312,7 +397,47 @@ At the rawest level, `related<T>(table, foreign_key, id)` fetches matching rows 
 | `foreign_key: true`, `index: true` | `TableBuilder.references(name, ref_table)` (foreign keys are enforced by bsqlite — an orphan insert fails) and `add_reference` (column + index on existing tables) |
 | self joins | the same helpers with the same table on both sides |
 
+Add a `comments` table and a `Comment` model to the blog — the same shape as `Article`:
+
 ```blood
+sql.exec_script("CREATE TABLE comments(id INTEGER PRIMARY KEY, article_id INTEGER NOT NULL REFERENCES articles(id), body TEXT NOT NULL)")?
+
+@derive(sql.Table, Eq, Show)
+@sql.Table(name: "comments")
+pub struct Comment {
+    pub id: i64,
+    pub article_id: i64,
+    pub body: str,
+}
+
+impl Model for Comment {
+    fn validate(comment: Comment) -> Errors {
+        let errors = Errors.new()
+        errors.presence("body", comment.body)
+        errors
+    }
+    fn insert_query(comment: Comment) -> sql.Query {
+        sql"INSERT INTO comments(id, article_id, body) VALUES(${comment.id}, ${comment.article_id}, ${comment.body})"
+    }
+    fn update_query(comment: Comment) -> sql.Query {
+        sql"UPDATE comments SET body = ${comment.body} WHERE id = ${comment.id}"
+    }
+}
+
+impl DeletableModel for Comment {
+    fn delete_query(comment: Comment) -> sql.Query {
+        sql"DELETE FROM comments WHERE id = ${comment.id}"
+    }
+}
+```
+
+With an article and two comments seeded, the helpers do the work — `has_many` returns a `Relation` you keep chaining, `belongs_to_required` fetches the parent, and `destroy_with_dependents` removes children and parent in one transaction:
+
+```blood
+let _ = Article.insert(Article { id: 1, title: "Hello", body: "First post", published: true })?
+let _ = Comment.insert(Comment { id: 1, article_id: 1, body: "Nice" })?
+let _ = Comment.insert(Comment { id: 2, article_id: 1, body: "Thanks" })?
+
 // has_many: a Relation you can keep chaining
 let comments = has_many("comments", "article_id", 1)
 comments.order_asc("id")
@@ -330,14 +455,58 @@ assert count("comments")? == 0
 assert count("articles")? == 0
 ```
 
-Not implementable in Blood, by the reflection/lifecycle limits documented elsewhere: the declarative macros themselves (`has_many :books` generating methods), `inverse_of` (no inverse resolution — you always pass the foreign key explicitly), association caching with `reload_`/`reset_` (nothing is cached; every helper call queries), `counter_cache` (cannot set the counter field without reflection), `autosave`/`accept_nested_attributes` (no reflection or mass assignment), `touch:` (no `touch` — use `save_timestamped`), association callbacks (the model-side `LifecycleModel`/`SqlCallbacks` cover the record's own lifecycle), `collection=`/`collection_singular_ids=` assignment and `build_`/`create_` on associations (construct the child struct explicitly and save it), and Single Table Inheritance and delegated types (no struct inheritance or reflection — a discriminator column plus explicit queries is the workaround).
+Not implementable in Blood, by the reflection/lifecycle limits documented elsewhere:
+
+- The declarative macros themselves (`has_many :books` generating methods)
+- `inverse_of` — no inverse resolution; you always pass the foreign key explicitly
+- Association caching with `reload_`/`reset_` — nothing is cached; every helper call queries
+- `counter_cache` — cannot set the counter field without reflection
+- `autosave` / `accept_nested_attributes` — no reflection or mass assignment
+- `touch:` — no `touch`; use `save_timestamped`
+- Association callbacks — the model-side `LifecycleModel`/`SqlCallbacks` cover the record's own lifecycle
+- `collection=` / `collection_singular_ids=` assignment and `build_`/`create_` on associations — construct the child struct explicitly and save it
+- Single Table Inheritance and delegated types — no struct inheritance or reflection; a discriminator column plus explicit queries is the workaround
 
 ## Optimistic locking
 
-A model may carry a `lock_version` field and implement `LockableModel` (`lock_version` and `with_bumped_lock`). Its `update_query` must set `lock_version = <current> + 1` and scope its `WHERE` with `lock_version = <current>`. `Record.save_locked()` validates, then updates only while the row still matches the in-memory version: zero matching rows means another writer got there first and the result is `.Stale` with nothing written; on success the in-memory version is bumped. New records insert normally. There is no automatic schema or query generation for the lock column; the model author owns both the query and the field.
+To detect lost updates, add a `lock_version` field to the model. The `update_query` must bump it (`lock_version = <current> + 1`) and scope its `WHERE` with `lock_version = <current>`; then implement `LockableModel` and call `save_locked()`.
+
+The full model — note how the `update_query` scopes its `WHERE` with the current version:
 
 ```blood
-// The model carries lock_version; update_query bumps it and scopes WHERE with it
+@derive(sql.Table, Eq, Show)
+@sql.Table(name: "locked_articles")
+pub struct LockedArticle {
+    pub id: i64,
+    pub title: str,
+    pub lock_version: i64,
+}
+
+impl Model for LockedArticle {
+    fn validate(article: LockedArticle) -> Errors {
+        let errors = Errors.new()
+        errors.presence("title", article.title)
+        errors
+    }
+    fn insert_query(article: LockedArticle) -> sql.Query {
+        sql"INSERT INTO locked_articles(id, title, lock_version) VALUES(${article.id}, ${article.title}, ${article.lock_version})"
+    }
+    fn update_query(article: LockedArticle) -> sql.Query {
+        sql"UPDATE locked_articles SET title = ${article.title}, lock_version = ${article.lock_version} + 1 WHERE id = ${article.id} AND lock_version = ${article.lock_version}"
+    }
+}
+
+impl LockableModel for LockedArticle {
+    fn lock_version(article: LockedArticle) -> i64 { article.lock_version }
+    fn with_bumped_lock(article: LockedArticle) -> LockedArticle {
+        LockedArticle { id: article.id, title: article.title.clone(), lock_version: article.lock_version + 1 }
+    }
+}
+```
+
+`save_locked()` validates, then updates only while the row still matches the in-memory version. Zero matching rows means another writer got there first: the result is `.Stale` and nothing is written. On success the in-memory version is bumped; new records insert normally.
+
+```blood
 let record = Record.new(LockedArticle { id: 1, title: "v0", lock_version: 0 })
 assert record.save_locked()? is .Saved
 record.value.title = "v1"
@@ -350,13 +519,38 @@ assert record.save_locked()? is .Stale      // nothing was written
 assert sql"SELECT title FROM locked_articles WHERE id = 1".scalar<str>()? == "someone else"
 ```
 
+There is no automatic schema or query generation for the lock column; the model author owns both the query and the field.
+
 ## Callbacks
 
-Models may implement `LifecycleModel` for the Rails callback lifecycle: `before_validation`, `after_validation`, `before_save`, `after_save`, `before_create`, `after_create`, `before_update`, `after_update`, `before_destroy` and `after_destroy`. Every hook has a default no-op body — implement only the hooks you need. A hook receives the model as a read view and returns `Option<Self>`: `.None` means unchanged, `.Some(copy)` replaces the model — `save_lifecycle(model, state)` / `Record.save_lifecycle()` thread the returned copies through the write in Rails' order (`before_validation` → validate → `after_validation` → `before_save` → `before_create`/insert/`after_create` or `before_update`/update/`after_update` → `after_save`) and adopt the final model back into the record. `destroy_lifecycle(model)` / `Record.destroy_lifecycle()` run `before_destroy` → delete → `after_destroy`.
+A model can implement `LifecycleModel` to hook into the Rails save/destroy lifecycle. Every hook has a default no-op body, so implement only the ones you need. A hook receives the model as a read view and returns `Option<Self>`: `.None` means unchanged, `.Some(copy)` replaces the model. `save_lifecycle` / `Record.save_lifecycle()` thread the returned copies through the write in Rails' order — `before_validation` → validate → `after_validation` → `before_save` → (`before_create`/insert/`after_create` or `before_update`/update/`after_update`) → `after_save` — and adopt the final model back into the record. `destroy_lifecycle` / `Record.destroy_lifecycle()` run `before_destroy` → delete → `after_destroy`.
 
-To halt an operation from a `before_*` hook — Rails' `throw :abort` — `fail CallbackAbort { message }`: on save it becomes `.Invalid` with the message on the `"base"` field and nothing is written; on destroy it propagates as an error and the row survives. The `Record` wrappers only borrow the record's value, so an aborted or invalid save leaves it untouched and still usable. `after_*` hooks cannot abort (the write or delete has already happened), and `after_destroy`'s returned copy is not threaded anywhere. Conditional callbacks (`:if`/`:unless`) are plain `if` statements inside the hook body; multiple conditions compose with `&&`.
+Here is a model that trims the title before validation and refuses a forbidden title in `before_save`. The `Model` impl is the same shape as `Article`, just on its own table:
 
 ```blood
+@derive(sql.Table, Eq, Show)
+@sql.Table(name: "callback_articles")
+pub struct CallbackArticle {
+    pub id: i64,
+    pub title: str,
+    pub body: str,
+    pub published: bool,
+}
+
+impl Model for CallbackArticle {
+    fn validate(article: CallbackArticle) -> Errors {
+        let errors = Errors.new()
+        errors.presence("title", article.title)
+        errors
+    }
+    fn insert_query(article: CallbackArticle) -> sql.Query {
+        sql"INSERT INTO callback_articles(id, title, body, published) VALUES(${article.id}, ${article.title}, ${article.body}, ${article.published})"
+    }
+    fn update_query(article: CallbackArticle) -> sql.Query {
+        sql"UPDATE callback_articles SET title = ${article.title}, body = ${article.body}, published = ${article.published} WHERE id = ${article.id}"
+    }
+}
+
 impl LifecycleModel for CallbackArticle {
     fn before_validation(model: CallbackArticle) -> Option<Self> fails { CallbackAbort } {
         .Some(CallbackArticle { id: model.id, title: model.title.trim(), body: model.body.clone(), published: model.published })
@@ -366,7 +560,11 @@ impl LifecycleModel for CallbackArticle {
         .None
     }
 }
+```
 
+To halt an operation from a `before_*` hook — Rails' `throw :abort` — `fail CallbackAbort { message }`: on save it becomes `.Invalid` with the message on the `"base"` field and nothing is written; on destroy it propagates as an error and the row survives. The `Record` wrappers only borrow the record's value, so an aborted or invalid save leaves it untouched and still usable. `after_*` hooks cannot abort (the write or delete has already happened). Conditional callbacks (`:if`/`:unless`) are plain `if` statements inside the hook body; multiple conditions compose with `&&`.
+
+```blood
 let record = Record.new(CallbackArticle { id: 1, title: "  Hello  ", body: "First post", published: false })
 assert record.save_lifecycle()? is .Saved(1)
 assert record.value.title == "Hello"        // the hook's copy was adopted
@@ -381,7 +579,14 @@ assert count("callback_articles")? == 1      // nothing new was written
 
 Hooks are pure functions of the model — Blood traits cannot declare `needs` — so they cannot touch the database; this mirrors Rails' own guidance to avoid side effects inside callbacks. For SQL statements around the write, implement `SqlCallbacks.before_save` / `SqlCallbacks.after_save` returning ordered lists of `sql.Query`: `save_with_callbacks(model, state)` validates first and executes the before queries, write, and after queries in a single write transaction, rolling back on any failure or on a row count other than one. `Record.save_with_callbacks` updates the record state on success. `SqlDestroyCallbacks` with `Record.destroy()` does the same for deletion. Ordinary `save`, bulk operations and direct `sql.Table` operations invoke no hooks. For nested transactions the caller must correctly bind the SQL package's `sql.InTx`; see the SQL package documentation.
 
-Not implementable in Blood, by the same reflection/lifecycle limits as elsewhere: `around_save`/`around_create`/`around_update`/`around_destroy` (no `yield` chaining — compose manually: do the pre-work, call the inner save, do the post-work), `after_initialize` and `after_find` (struct literals and generic finders have no hook points — call a normalizing function after construction or find), `after_touch` (no `touch`; use `save_timestamped`), `after_commit`/`after_rollback` (the SQL package commits inside `tx_write` with no post-commit registry — `SqlCallbacks` after-hooks run inside the transaction, the closest available semantics), association callbacks and cascading (no association reflection; `destroy_with_dependents` cascades explicitly), and `ActiveRecord::Suppressor` (no dynamic suppression registry).
+Not implementable in Blood, by the same reflection/lifecycle limits as elsewhere:
+
+- `around_save` / `around_create` / `around_update` / `around_destroy` — no `yield` chaining; compose manually (do the pre-work, call the inner save, do the post-work)
+- `after_initialize` and `after_find` — struct literals and generic finders have no hook points; call a normalizing function after construction or find
+- `after_touch` — no `touch`; use `save_timestamped`
+- `after_commit` / `after_rollback` — the SQL package commits inside `tx_write` with no post-commit registry; `SqlCallbacks` after-hooks run inside the transaction, the closest available semantics
+- Association callbacks and cascading — no association reflection; `destroy_with_dependents` cascades explicitly
+- `ActiveRecord::Suppressor` — no dynamic suppression registry
 
 ## Schema and migrations
 
