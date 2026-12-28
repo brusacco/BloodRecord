@@ -8,6 +8,7 @@ BloodRecord is an experimental, Rails-inspired ORM prototype for Blood 0.0.25. I
 
 - [Setup and verification](#setup-and-verification)
 - [Quick start](#quick-start)
+- [Using BloodRecord as a dependency](#using-bloodrecord-as-a-dependency)
 - [Models and persistence](#models-and-persistence)
 - [Timestamps](#timestamps)
 - [Validation](#validation)
@@ -16,9 +17,11 @@ BloodRecord is an experimental, Rails-inspired ORM prototype for Blood 0.0.25. I
 - [Optimistic locking](#optimistic-locking)
 - [Callbacks](#callbacks)
 - [Schema and migrations](#schema-and-migrations)
+- [Migration files and commands](#migration-files-and-commands)
 - [Active Record Basics coverage](#active-record-basics-coverage)
 - [File-backed SQLite workload benchmark](#file-backed-sqlite-workload-benchmark)
 - [Possible SQLite C backend (feasibility notes)](#possible-sqlite-c-backend-feasibility-notes)
+- [License](#license)
 
 ## Setup and verification
 
@@ -132,6 +135,32 @@ assert count("articles")? == 0
 ```
 
 That is the whole CRUD loop. The sections that follow each add one capability to this same example: validation, queries, associations, timestamps, optimistic locking, callbacks, and migrations.
+
+## Using BloodRecord as a dependency
+
+To use BloodRecord in your own Blood project, add it as a Git dependency. The tool prints the exact `Dep` and `Grant` lines your manifest needs; paste them into `package.blood` and lock the tree:
+
+```console
+blood pkg add --name bloodrecord --caps Clock,Fs,Stdio,Env github:brusacco/BloodRecord@v0.2.0
+```
+
+```blood
+// package.blood
+Package {
+    name: "myapp"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "bloodrecord", source: .Git { url: "https://github.com/brusacco/BloodRecord.git", tag: "v0.2.0" }, caps: [.Clock, .Fs, .Stdio, .Env] }
+    ]
+    grants: [
+        Grant { via: ["bloodrecord", "sql"], caps: [.Clock] }
+        Grant { via: ["bloodrecord", "sql.sqlite"], caps: [.Clock, .Fs, .Stdio] }
+        Grant { via: ["bloodrecord", "sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }
+    ]
+}
+```
+
+Then `blood pkg lock` pins the tree (`bloodrecord`, `sql`, `sql.sqlite` and `bsqlite` — four verified dependencies) and `blood check` validates it. The `.Env` cap covers the generator program's argument reading (see [Migration files and commands](#migration-files-and-commands)); Blood checks a dependency's mains even when you never run them.
 
 ## Models and persistence
 
@@ -738,7 +767,7 @@ Package {
     name: "myapp"
     version: "0.1.0"
     deps: [
-        Dep { name: "bloodrecord", source: .Git { url: "https://github.com/brusacco/BloodRecord.git", tag: "v0.1.0" }, caps: [.Clock, .Fs, .Stdio, .Env] }
+        Dep { name: "bloodrecord", source: .Git { url: "https://github.com/brusacco/BloodRecord.git", tag: "v0.2.0" }, caps: [.Clock, .Fs, .Stdio, .Env] }
     ]
     grants: [
         Grant { via: ["bloodrecord", "sql"], caps: [.Clock] }
