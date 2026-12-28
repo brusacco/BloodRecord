@@ -2,6 +2,8 @@ Package {
     name: "bloodrecord"
     version: "0.1.0"
     toolchain: "0.0.25"
+    caps: [.Clock, .Fs, .Stdio]
+    test_caps: [.Env]
     deps: [
         Dep { name: "sql", source: .Blood, caps: [.Clock] },
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
